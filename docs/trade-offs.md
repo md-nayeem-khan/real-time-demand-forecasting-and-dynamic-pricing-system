@@ -25,10 +25,10 @@ Use **lightweight tree-based models (XGBoost, LightGBM)** instead of deep neural
 ### Rationale
 
 **Why Tree-Based Models:**
-1. **Latency is Critical**: P99 < 50ms requirement leaves ~10ms budget for inference
+1. **Inference Cost is Structural**: the background refresher re-scores 600 (region, product) pairs every 60s across 5 horizons — the < 10ms inference NFR is what makes that loop cheap on CPU; deep models would force GPUs or a slower refresh cadence
 2. **Explainability Matters**: Regulatory and customer service need transparent pricing factors
 3. **Production Simplicity**: CPU inference avoids GPU orchestration complexity
-4. **Sufficient Accuracy**: 12-15% MAPE meets business requirements (15-20% tolerance)
+4. **Sufficient Accuracy**: 12-15% MAPE meets the < 15% target (alert threshold 18% — see failure-scenarios #8)
 5. **Faster Iteration**: Rapid experimentation and deployment cycles
 
 **Cost of Decision:**
@@ -86,7 +86,7 @@ Batch Path: S3 Data Lake → Spark → Hive/BigQuery → Model Training
 ```
 
 ### Validation
-- Cloud cost modeling: Hybrid architecture saves 40-50% vs. pure streaming (based on AWS pricing calculator)
+- Design-phase cost modeling (AWS pricing calculator) estimates 40-50% savings vs. pure streaming — to be validated against actual bills
 - Lambda architecture pattern widely adopted (LinkedIn, Netflix) for similar real-time + batch requirements
 
 ---
@@ -110,7 +110,7 @@ Favor **availability over consistency** for pricing cache (AP in CAP theorem), w
 **Why Eventual Consistency:**
 1. **User Experience**: API must remain available during network partitions
 2. **Acceptable Staleness**: 30-60s old prices still accurate enough for business needs
-3. **Latency Requirement**: Strong consistency adds 10-15ms, violates P99 < 50ms SLA
+3. **Latency Requirement**: Strong consistency adds 10-15ms, violates the P99 < 50ms SLO
 4. **Real-World Impact**: Price differences of 1-2% from staleness rarely affect booking decisions
 
 **Cost of Decision:**
@@ -119,17 +119,17 @@ Favor **availability over consistency** for pricing cache (AP in CAP theorem), w
 - Edge cases where users see different prices in quick succession
 
 **Mitigation Strategies:**
-- TTL-based cache expiration (30s default, 60s max)
-- Background refresh workers proactively update hot keys
-- Client-side cache-control headers for idempotency
-- Price consistency within single user session (session affinity)
+- TTL-based cache expiration (30s default, 60s max) with ±10% jitter to avoid synchronized expiry
+- Background refresh workers proactively update hot keys; per-key request coalescing (singleflight) prevents miss stampedes
+- **Quote-based price locking**: the price a user sees carries a `quote_id` honored at checkout for 120s (see FR-8) — this is what guarantees user-facing price consistency, so the cache layer never has to; no session affinity is needed and API pods stay fully stateless
 
 ### Alternative Considered:**
 - Strong consistency with Paxos/Raft: Rejected due to latency overhead
 - Read-through cache with database fallback: Rejected due to database becoming bottleneck
+- Session affinity for per-user price stability: Rejected — it violates the stateless-service principle, breaks on pod restarts, and still cannot survive a cache TTL expiry; the quote mechanism solves the actual problem
 
 ### Validation
-- CAP theorem analysis: AP systems achieve higher availability (Redis Sentinel: 99.95% vs Raft consensus: 99.5%)
+- Consensus-based reads add round-trips on the critical path; an AP cache with TTLs keeps reads local and available through partitions — the standard CAP trade for read-heavy pricing
 - Redis benchmarks show 1-3ms P99 latency at 50K ops/sec with TTL-based expiration
 
 ---
@@ -426,16 +426,16 @@ Implement **graceful degradation** with fallback strategies at every layer.
 
 **Why Graceful Degradation:**
 1. **User Experience**: Prefer slightly stale price over error message
-2. **Availability SLA**: 99.9% requires resilience to partial failures
+2. **Availability SLO**: 99.9% requires resilience to partial failures
 3. **Business Impact**: Downtime costs $1K+/minute in lost revenue
 4. **Dependency Failures**: External APIs (weather, events) fail regularly
 
-**Fallback Hierarchy:**
+**Fallback Hierarchy** (single canonical ladder, referenced by all failure scenarios):
 ```
-1. Primary: Real-time ML inference
-2. Fallback 1: Cached forecast (up to 5 min old)
-3. Fallback 2: Historical average for time/region
-4. Fallback 3: Static base price (no surge)
+1. Primary:    Pre-computed forecast from the forecast store (≤ 2 min old — normal operation)
+2. Fallback 1: Last-known-good forecast (up to 10 min old, response marked degraded=true)
+3. Fallback 2: Historical average for this hour/region (from warm cache)
+4. Fallback 3: Static base price, surge_multiplier = 1.0 (never fail the request)
 ```
 
 **Cost of Decision:**
@@ -449,8 +449,8 @@ Implement **graceful degradation** with fallback strategies at every layer.
 - Graceful degradation TTL (max 10 minutes)
 
 ### Validation
-- Availability mathematics: Graceful degradation with 3-level fallback achieves 99.9%+ (vs 99% fail-fast)
-- Chaos engineering studies show fallback strategies reduce customer-facing errors by 80-90%
+- Availability composition: five serial ~99.9% dependencies compose to roughly 99.5%; the fallback ladder is what lifts *serving* availability back to ≥ 99.9% by masking single-dependency failures (see SA-3). To be verified with chaos experiments.
+- Published chaos engineering practice shows fallback strategies substantially reduce customer-facing errors during partial outages
 
 ---
 
@@ -479,7 +479,7 @@ Implement **graceful degradation** with fallback strategies at every layer.
 - Monitor industry trends and emerging technologies
 
 ### Metrics Tracked
-- **Latency**: Benchmark testing ensures model choice meets SLA targets
+- **Latency**: Benchmark testing ensures model choice meets SLO targets
 - **Cost**: Cloud cost calculators validate polyglot persistence efficiency
 - **Incidents**: Chaos testing validates failure scenarios
 - **Development Velocity**: Track implementation time for new features

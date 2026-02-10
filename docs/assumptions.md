@@ -38,7 +38,7 @@ This document outlines the key assumptions made during the design and implementa
 - Price increases risk demand destruction
 - Optimal price balances revenue and conversion
 
-**Validation**: Supported by published research on ride-hailing elasticity (Cohen et al., 2016) showing 10-15% coefficient
+**Validation**: Supported by published empirical work on ride-hailing price elasticity (e.g., Cohen et al., 2016, using Uber surge data); exact elasticity coefficients are estimated per region from our own experiment data rather than assumed from literature
 
 ---
 
@@ -55,7 +55,7 @@ This document outlines the key assumptions made during the design and implementa
 - Audit logs for regulatory reporting
 - Explanation APIs for transparency compliance
 
-**Validation**: Based on documented regulations (NYC TLC surge cap 2.8x, California AB5)
+**Validation**: Based on documented regulatory patterns — e.g., anti-price-gouging statutes that cap surge during declared emergencies in several US states, and India's Motor Vehicle Aggregator Guidelines capping ride-hail surge multipliers. Per-region caps are configuration, so jurisdiction specifics are a data problem, not a code problem.
 
 ---
 
@@ -104,11 +104,11 @@ This document outlines the key assumptions made during the design and implementa
 - Clock skew across distributed services
 
 **Implications**:
-- Use event-time semantics with watermarking
+- Use event-time semantics with watermarking — watermark = max observed event time − **30s**
 - Idempotent event processing with deduplication keys
-- Late-arrival handling with configurable grace periods
+- Late-arrival handling with a **5-minute grace period**: events arriving within grace trigger incremental window updates; later events go to a side output for offline correction in the warehouse (they never mutate served features)
 
-**Validation**: Consistent with Apache Kafka documentation (5-10% out-of-order in distributed systems)
+**Validation**: Out-of-order arrival is inherent to mobile clients with offline buffering plus distributed brokers; the 30s/5min values are initial settings to be tuned against observed event-time skew
 
 ---
 
@@ -125,7 +125,7 @@ This document outlines the key assumptions made during the design and implementa
 - Imputation strategies for missing data
 - Data quality metrics and monitoring
 
-**Validation**: Typical real-world datasets have 2-5% missing values (Kaggle benchmark analysis)
+**Validation**: Missing/inconsistent values in the low single-digit percent range are the norm in operational datasets; data quality monitoring quantifies the actual rate once pipelines run
 
 ---
 
@@ -142,7 +142,7 @@ This document outlines the key assumptions made during the design and implementa
 - TTL-based cache expiration
 - Eventual consistency acceptable
 
-**Validation**: Simulated testing shows <1% accuracy impact with 60s staleness for demand forecasting
+**Validation plan**: Backtest replay with artificially delayed features — hypothesis is <1% MAPE impact at 60s staleness; this assumption is revisited if the backtest disproves it
 
 ---
 
@@ -228,8 +228,9 @@ This document outlines the key assumptions made during the design and implementa
 - System design targets 99.9%, not 99.99%
 - No custom HA mechanisms for infrastructure
 - Monitoring and alerting on infrastructure metrics
+- **Composed availability**: five serial ~99.9% dependencies compose to roughly 99.5% — the 99.9% *serving* target is only reachable because graceful degradation masks individual dependency failures (Redis outage → L1 + defaults; PostgreSQL outage → cached rules; forecast outage → fallback ladder). Full-fidelity availability is ~99.5%; degraded-but-serving availability is ≥ 99.9%. See [Trade-offs #10](trade-offs.md).
 
-**Validation**: AWS EKS, MSK, ElastiCache guarantee 99.9% availability per published SLAs
+**Validation**: Managed-service SLAs (AWS EKS, MSK, ElastiCache) publish availability targets in the 99.9%+ range; exact figures vary by service and tier and are re-checked per deployment
 
 ---
 
@@ -259,9 +260,9 @@ This document outlines the key assumptions made during the design and implementa
 - Data residency requirements
 
 **Implications**:
-- Separate Kafka topics and databases per region
-- Regional deployment clusters
-- No cross-region pricing dependencies
+- Each geographic **super-region** (US / EU / APAC) runs a fully isolated stack (its own Kafka cluster, databases, and services) to satisfy data residency
+- Within a super-region's stack, topics are shared and **keyed/partitioned by region_id** (see [Data Flow](../architecture/data-flow.md)) — per-city topics would explode topic count without adding isolation
+- No cross-region pricing dependencies; no user data crosses super-region boundaries (only model artifacts and configuration replicate, via S3/CI)
 
 **Validation**: GDPR (EU), CCPA (California) mandate regional data residency and isolation
 
@@ -307,9 +308,8 @@ This document outlines the key assumptions made during the design and implementa
 **Assumption**: Top 20 features contribute 80% of predictive power (Pareto principle).
 
 **Rationale**:
-- Historical analysis of feature importance
-- SHAP value distributions
-- Feature ablation studies
+- Concentration of importance in a small feature subset is the common pattern in tabular ML
+- To be confirmed on our data via SHAP value distributions and feature ablation studies once training data exists
 
 **Implications**:
 - Focus feature engineering on high-impact signals
@@ -418,8 +418,9 @@ This document outlines the key assumptions made during the design and implementa
 - Avoid personalized pricing discrimination concerns
 
 **Implications**:
-- User IDs hashed/anonymized in logs
+- User IDs hashed in logs — note that **hashed IDs remain pseudonymous personal data under GDPR**, so they still require a deletion path, not just hashing
 - Aggregate features only (region-level, not user-level)
+- **Erasure design**: a key-mapping table (hashed_id → user) supports right-to-erasure; Kafka copies expire naturally at 7-day retention; a scheduled purge job deletes the user's rows from `events_raw` (90-day retention bounds the blast radius); aggregates contain no per-user data
 - GDPR/CCPA compliance by design
 
 **Validation**: Privacy-by-design principles (GDPR Article 25) and data minimization best practices
@@ -461,7 +462,7 @@ This document outlines the key assumptions made during the design and implementa
 ### High-Impact Risks
 1. **Regulatory Changes**: Sudden caps on dynamic pricing could require major system redesign
 2. **Model Drift**: Unexpected demand pattern shifts (e.g., pandemic) invalidate historical models
-3. **Infrastructure SLA Violations**: Cloud provider outages below 99.9% cause system SLA breaches
+3. **Infrastructure SLA Violations**: Cloud provider outages below 99.9% cause system SLO breaches
 
 ### Mitigation Strategies
 - **Assumption Monitoring**: Automated alerts when metrics deviate from expected ranges (Prometheus)

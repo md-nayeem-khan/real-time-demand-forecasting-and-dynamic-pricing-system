@@ -41,11 +41,15 @@ WARN [Consumer] Rebalancing in progress
 #### Design-Time Protections
 
 1. **Multi-Broker Replication**
-   - Replication factor: 3 (tolerates 2 broker failures)
+   - Replication factor: 3 — data survives the loss of 2 brokers; the cluster stays *writable* through the loss of 1 (min ISR 2 means a second concurrent loss blocks acks=all producers until recovery)
    - Min in-sync replicas (ISR): 2 (ensures durability)
    - Partitions distributed across availability zones
 
 2. **Producer Configuration**
+   - `acks=all` with `min.insync.replicas=2` — no acknowledged event can be lost to a single broker failure
+   - `enable.idempotence=true` — broker-side dedup of producer retries (no duplicate events from resends)
+   - Retries with exponential backoff + jitter; `delivery.timeout.ms=120000`
+   - Local buffering absorbs short broker unavailability; buffer-full triggers backpressure to the ingestion API (503 to event producers, never silent drops)
 
 3. **Consumer Group Rebalancing**
    - Multiple consumers in group (auto-rebalance)
@@ -76,7 +80,7 @@ WARN [Consumer] Rebalancing in progress
 
 **Graceful Degradation:**
 - Feature computation delayed by 2-5 minutes (acceptable per DA-3 assumption)
-- Pricing API continues serving cached forecasts (TTL: 5 min)
+- Pricing API continues serving last-known-good forecasts via the fallback ladder (up to 10 min)
 - No user-facing impact if recovery within 5 minutes
 
 ---
@@ -92,36 +96,33 @@ WARN [Consumer] Rebalancing in progress
 - Consumer lag recovery < 10 minutes
 - No pricing API errors during failure
 
-**Historical Incidents:**
-- **2024-08-15**: Broker OOM killed → Auto-restart in 45s, no data loss
-- **2024-11-23**: Network partition → Consumer rebalance in 12s, 3min lag recovery
-
 ---
 
 ## 2. Model Inference Timeout / Service Crash
 
 ### Scenario Description
-ML inference service becomes slow (>10ms P99) or crashes due to memory leak, OOM, or high load.
+ML inference service becomes slow (>10ms P99) or crashes due to memory leak, OOM, or high load. Because inference runs in the **background forecast refresh loop** (not the request path), the immediate effect is that served forecasts stop refreshing and age toward their 180s TTL — API latency is unaffected.
 
 ### Impact Assessment
 
 | Severity | Component | Impact |
 |----------|-----------|--------|
-| **Critical** | Pricing API | Cannot generate real-time forecasts |
-| **High** | Revenue | Potential 5-10% revenue loss if prolonged |
-| **Medium** | User Experience | Increased latency or fallback pricing |
+| **High** | Forecast Freshness | Forecasts stale after 180s (3 missed refresh cycles); fallback ladder engages |
+| **High** | Revenue | Potential 5-10% revenue loss if prolonged (prices stop tracking demand) |
+| **Low** | User Experience | No latency impact; responses marked `degraded=true` once fallbacks engage |
 
 ### Symptoms & Detection
 
 **Monitoring Alerts:**
-- Inference latency spike (Prometheus: `inference_duration_seconds_p99 > 0.05`)
+- Inference latency spike (Prometheus: `inference_duration_seconds_p99 > 0.01` — the 10ms NFR)
 - Model service HTTP 5xx errors (Prometheus: `http_requests_total{status=~"5.."}`)
 - Memory usage threshold (Prometheus: `container_memory_usage_bytes > 8GB`)
+- Forecast staleness (Prometheus: `forecast_age_seconds > 180` for any active region)
 
 **Logs:**
 ```
-ERROR [Inference] Model inference timeout after 100ms
-ERROR [API] Failed to get forecast: connection refused
+ERROR [Refresher] Model inference timeout after 200ms — cycle skipped
+WARN  [API] Forecast for sg-central:standard is stale (age 195s), using fallback
 ```
 
 **Time to Detection:** < 15 seconds
@@ -139,10 +140,10 @@ ERROR [API] Failed to get forecast: connection refused
    - **Open**: After 5 failures, stop sending requests for 30s
    - **Half-Open**: After 30s, try 1 request to test recovery
 
-2. **Timeout Configuration**
-   - Inference service timeout: 50ms (P99 budget: 10ms inference + 40ms network/processing)
-   - API timeout: 100ms (allows retries)
-   - Client timeout: 200ms (user-facing)
+2. **Timeout Configuration** (inner timeouts must nest inside outer budgets)
+   - Forecast store read (request path): 10ms — leaves 40ms of the 50ms API budget for the fallback ladder
+   - Refresher → inference call (background): 200ms — generous because it is off the request path; a timed-out cycle is simply retried next interval
+   - Client timeout: 200ms (user-facing outer bound)
 
 3. **Bulkhead Pattern**
    - Separate thread pools for critical vs. non-critical requests
@@ -150,7 +151,11 @@ ERROR [API] Failed to get forecast: connection refused
 
 #### Runtime Responses
 
-**Fallback Hierarchy:**
+**Fallback Hierarchy** (canonical ladder — same one in Trade-offs #10):
+1. Pre-computed forecast from the forecast store (≤ 2 min old — normal operation)
+2. Last-known-good forecast (up to 10 min old, response marked `degraded=true`)
+3. Historical average for this hour/region (from warm cache)
+4. Static base price, surge_multiplier = 1.0 (never fail the request)
 
 **Automatic Recovery:**
 
@@ -159,7 +164,7 @@ ERROR [API] Failed to get forecast: connection refused
    - Restart pod if 3 consecutive failures
    - Readiness probe ensures pod ready before traffic routing
 
-2. **Horizontal Pod Autoscaler (HPA)**
+2. **Horizontal Pod Autoscaler (HPA)** — inference/refresher service (the pricing API scales separately at 5-50 pods per NFR-4)
    ```yaml
    minReplicas: 3
    maxReplicas: 20
@@ -207,7 +212,7 @@ ERROR [API] Failed to get forecast: connection refused
 - Verify fallback activation and recovery time
 
 **Success Criteria:**
-- Fallback activation within 2 seconds of inference failure
+- Fallback activation within 2 seconds of forecast-store read failure or staleness detection
 - User-facing error rate < 0.1%
 - Revenue impact < 2% during degraded mode
 
@@ -251,10 +256,13 @@ Redis cluster becomes unavailable or experiences high latency due to network iss
    ```
 
 2. **Default Feature Values**
+   - Every feature has a defined neutral default: `demand_trend = 0`, `available_drivers = region median`, `weather = seasonal norm`, `event_score = 0`
+   - Defaults produce a surge multiplier of ~1.0 (neutral) rather than an error — degraded pricing is conservative, never wild
+   - Responses computed on defaults are marked `degraded=true` and counted in the degradation-rate metric
 
 3. **Redis High Availability**
    - Redis Sentinel for automatic failover
-   - 3-node cluster with replication
+   - 6-node cluster: 3 masters + 3 replicas (matches the sizing in [Data Flow](../architecture/data-flow.md))
    - Read replicas for query offloading
 
 #### Runtime Responses
@@ -262,6 +270,8 @@ Redis cluster becomes unavailable or experiences high latency due to network iss
 **Automatic Recovery:**
 
 1. **Connection Retry Logic**
+   - Exponential backoff 50ms → 1s with jitter, max 3 attempts per request
+   - Connection pool health checks evict dead connections; reconnect storms are rate-limited
 
 2. **Circuit Breaker for Redis**
    - After 10 failures, stop querying Redis for 60s
@@ -273,6 +283,9 @@ Redis cluster becomes unavailable or experiences high latency due to network iss
    - Client library handles reconnection
 
 **Graceful Degradation:**
+- Serve last-known features from per-pod L1 cache for up to 10 minutes (degradation TTL)
+- Beyond L1: neutral default features (above) — never an error to the caller
+- Forecast quality flag propagates to responses (`degraded=true`); alert fires if >5% of responses are degraded for 10 minutes
 
 **Operational Procedures:**
 
@@ -309,8 +322,8 @@ Primary PostgreSQL instance fails or experiences slow queries (>100ms P99).
 
 | Severity | Component | Impact |
 |----------|-----------|--------|
-| **Medium** | Pricing Rules | Cannot fetch dynamic pricing config |
-| **Medium** | Audit Logs | Cannot write audit trail |
+| **Medium** | Pricing Rules | Rule *changes* blocked during failover; reads keep working from caches |
+| **Low** | Config Audit | Config-change audit writes queue and retry (decision audit is unaffected — it never touches PostgreSQL) |
 | **Low** | API (reads) | Cached data serves most requests |
 
 ### Mitigation Strategies
@@ -322,8 +335,12 @@ Primary PostgreSQL instance fails or experiences slow queries (>100ms P99).
    - Automatic failover with AWS RDS/Cloud SQL
 
 2. **Read-Write Splitting**
+   - Reads (rule fetches, admin queries) → replicas; writes (rule changes, config audit) → primary
+   - Rule reads are additionally cached in-pod (60s TTL), so PostgreSQL sees ~200 QPS, not request-rate traffic
 
 3. **Connection Pooling**
+   - PgBouncer in transaction mode; ~10 connections per pod, hard cap 200 total
+   - Prevents connection exhaustion during pod scale-out (50 pods × uncapped connections would exceed PostgreSQL limits)
 
 #### Runtime Responses
 
@@ -332,16 +349,16 @@ Primary PostgreSQL instance fails or experiences slow queries (>100ms P99).
    - DNS update to point to new primary
 
 2. **Fallback for Reads:**
-   - Use cached pricing rules (TTL: 1 hour)
-   - Reads can tolerate staleness
+   - In-pod rule cache normally refreshes every 60s; during an outage the stale-serve window extends to 1 hour
+   - Reads can tolerate staleness — rules change quarterly (BA-4)
 
 3. **Fallback for Writes:**
-   - Buffer audit logs in Kafka
-   - Replay after database recovery
+   - Decision audit is unaffected — it flows Kafka → ClickHouse and never touches PostgreSQL
+   - Config/rule-change writes queue and retry against the promoted primary
 
 **Degradation:**
-- Non-critical writes (audit logs) can be delayed
-- Critical writes (pricing rule updates) queue and retry
+- Rule *reads* keep working from in-pod caches (60s TTL, extended during outage)
+- Rule *changes* are briefly unavailable (1-2 min failover window) — acceptable per BA-4 (rules change quarterly, not minutely)
 
 ---
 
@@ -364,6 +381,8 @@ Third-party APIs (weather, traffic, events) become unavailable or rate-limited.
    - Use cached values during circuit open
 
 2. **Default Values**
+   - Weather → seasonal norm for the region/hour; traffic_index → hour-of-day median; event_score → 0
+   - Missing external signals shrink the event/weather factor contributions toward neutral instead of erroring — the forecast degrades by the documented 3-5% accuracy, nothing else changes
 
 3. **Non-Blocking Enrichment**
    - External data enriches forecast but not required
@@ -385,21 +404,24 @@ Entire AWS region (e.g., us-east-1) becomes unavailable.
 
 ### Mitigation Strategies
 
-1. **Multi-Region Deployment**
-   - Active-Active: Each region operates independently
-   - Regional data isolation (no cross-region dependencies)
+**Current state** (full active-active is future work — see [Future Improvements #6](future-improvements.md)):
 
-2. **DNS Failover**
-   - Route53 health checks (30s interval)
-   - Automatic traffic rerouting to healthy regions
+1. **Regional Isolation**
+   - Each geographic super-region (US/EU/APAC) runs an independent stack (SA-5); an outage in one never cascades to the others
+   - What replicates across regions: model artifacts and configuration (via S3/CI) — **never user data** (data residency, SP-1/SA-5)
 
-3. **Data Replication**
-   - Kafka MirrorMaker for cross-region replication (async)
-   - Database cross-region read replicas
+2. **Standby Failover Within the Jurisdiction**
+   - A warm standby cluster in a second cloud region *inside the same data-residency jurisdiction* (e.g., us-east-1 → us-west-2)
+   - Route53 health checks (30s interval) trigger DNS failover
+   - Standby starts in **base-price mode** (static prices, no surge) while Kafka consumers rebuild feature/forecast state from the replicated event stream
+
+3. **What Is Lost and Accepted**
+   - Up to RPO of in-flight events (1 min) and recent feature state — rebuilt from Kafka replay
+   - Surge pricing is suspended in the failed-over region until state is warm (~10-15 min); base prices keep the marketplace operating
 
 **Recovery Time:**
-- DNS propagation: 1-5 minutes
-- Data synchronization: 10-30 minutes
+- DNS failover: 1-5 minutes
+- Full pricing capability (state warm): 10-15 minutes → matches the 15-minute RTO in [Disaster Recovery](../architecture/high-level.md)
 
 ---
 
@@ -411,6 +433,9 @@ Sudden traffic spike (10x normal) due to DDoS attack or legitimate viral event.
 ### Mitigation Strategies
 
 1. **Rate Limiting**
+   - Token bucket: 1,000 req/min per user, 5,000 req/min per IP (consistent with the API layer config)
+   - Edge enforcement first (WAF/CDN rules) so abusive traffic never reaches origin
+   - Adaptive shedding under overload: anonymous/read-only traffic is dropped before authenticated quote requests
 
 2. **Auto-Scaling**
    - HPA scales pods from 5 to 50 within 2 minutes
@@ -431,29 +456,35 @@ Sudden traffic spike (10x normal) due to DDoS attack or legitimate viral event.
 ### Scenario Description
 Model accuracy degrades over time due to changing demand patterns.
 
-### Detection
+### Detection (two speeds — minutes for damage, days for drift)
 
-**Monitoring:**
-- MAPE increases by >20% week-over-week
-- Prediction vs. actual demand divergence
+**Fast: real-time price-sanity alarms** (catch a *bad model* before accuracy metrics can):
+- \>20% of quotes hitting the max cap for 5 minutes → page
+- Regional mean surge jumps >50% vs. its 1-hour baseline → page
+- Surge distribution shift (KS test vs. trailing 24h) → warn
+- These fire within **minutes** of a bad model reaching traffic — they are the primary defense, since MAPE needs ground truth that only exists after the forecast horizon elapses
 
-**Alerts:**
-- Daily model performance report
-- Alert if MAPE > 20% for 3 consecutive days
+**Slow: accuracy monitoring** (catch gradual *drift*):
+- Ground truth: actual demand per (region, product, minute) is computed from the event stream once each horizon elapses, joined to logged predictions in ClickHouse
+- Daily model performance report; 7-day rolling MAPE per region
+- Alert if 7-day rolling MAPE > 18% for 3 consecutive days (target is < 15%; 18% is the alert threshold, consistent with the [alerting stack](../architecture/high-level.md))
 
 ### Mitigation
 
-1. **Automated Retraining**
+1. **Kill Switch First** (FR-9)
+   - Freeze surge or pin multipliers via the Admin API — propagates in < 5s
+   - This is the immediate response to a misbehaving model; retraining comes after
+
+2. **Model Rollback**
+   - Instant switch to the previous registered version (kept warm in the inference LRU cache)
+
+3. **Automated Retraining**
    - Trigger emergency retraining if drift detected
    - Retraining completes within 4 hours
 
-2. **A/B Testing**
+4. **A/B Testing**
    - New model tested on 10% traffic before full rollout
    - Automatic rollback if performance worse
-
-3. **Manual Overrides**
-   - Ops team can apply rule-based pricing during drift
-   - Override lasts until new model deployed
 
 ---
 
@@ -462,13 +493,14 @@ Model accuracy degrades over time due to changing demand patterns.
 | Failure Scenario | Detection Time | Recovery Time | User Impact | Revenue Impact | Mitigation Effectiveness |
 |------------------|----------------|---------------|-------------|----------------|------------------------|
 | Kafka Broker Failure | <30s | 2-5 min | None (if <5min) | 0% | ✅ Excellent |
-| Inference Timeout | <15s | <2 min | Low (fallback) | <2% | ✅ Excellent |
-| Redis Unavailability | <30s | <10s | Low (cached) | <1% | ✅ Excellent |
-| Database Failure | <60s | 1-2 min | Low (cached) | <5% | ✅ Good |
+| Inference Timeout (background) | <15s | <2 min | None (forecast TTL absorbs) | <2% | ✅ Excellent |
+| Redis Unavailability | <30s | <10s | Low (L1 + defaults) | <1% | ✅ Excellent |
+| Database Failure | <60s | 1-2 min | Low (cached rules) | <5% | ✅ Good |
 | External API Failure | <60s | N/A (degraded) | None | <3% | ✅ Good |
-| Multi-Region Outage | <5 min | 5-30 min | High (region) | 100% (region) | ⚠️ Moderate |
+| Full Region Outage | <5 min | 15 min (RTO) | High (region, base-price mode) | Partial (region, surge suspended) | ⚠️ Moderate |
 | DDoS Attack | <1 min | Varies | Medium (delays) | 10-30% | ⚠️ Moderate |
-| Model Drift | 1-3 days | 4-24 hours | Medium | 5-15% | ⚠️ Moderate |
+| Bad Model (mispricing) | **Minutes** (price-sanity alarms) | <5 min (kill switch / rollback) | Medium | <5% | ✅ Good |
+| Model Drift (gradual) | 1-3 days (MAPE) | 4-24 hours (retrain) | Low | 5-15% | ⚠️ Moderate |
 
 ---
 

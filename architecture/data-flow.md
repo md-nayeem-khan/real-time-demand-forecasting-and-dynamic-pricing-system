@@ -53,7 +53,11 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │   │  └─ system-events        (config changes, model updates)             │  │
 │   │                                                                      │  │
 │   │  Configuration:                                                      │  │
-│   │  • Partitions: 12 per topic (by region_id hash)                      │  │
+│   │  • Partitions: 12 per topic (by region_id hash; peak 50K ev/s        │  │
+│   │    ÷ ~4-5K ev/s per partition — see capacity derivation)             │  │
+│   │  • Hot-region skew: regions sustaining >5K ev/s are sub-keyed        │  │
+│   │    (region_id#0..N) to spread one hot region across partitions;      │  │
+│   │    Flink re-aggregates sub-keys inside the window                    │  │
 │   │  • Replication Factor: 3                                             │  │
 │   │  • Min In-Sync Replicas: 2                                           │  │
 │   │  • Retention: 7 days (compliance + replay capability)                │  │
@@ -81,7 +85,7 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  ┌────────────────────────────┐  │  │  ┌────────────────────────────────┐  │
 │  │ Aggregation Logic          │  │  │  │ Data Warehouse Tables          │  │
 │  ├────────────────────────────┤  │  │  ├────────────────────────────────┤  │
-│  │ • booking_count_1min       │  │  │  │ • events_raw (all events)      │  │
+│  │ • booking_count_1min       │  │  │  │ • events_raw (90-day TTL)      │  │
 │  │ • search_volume_5min       │  │  │  │ • demand_hourly (aggregated)   │  │
 │  │ • cancel_rate_15min        │  │  │  │ • pricing_decisions (audit)    │  │
 │  │ • available_drivers        │  │  │  │ • model_performance (metrics)  │  │
@@ -97,7 +101,7 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  └────────────────────────────┘  │  │  │ • A/B test analysis            │  │
 │                                  │  │  └────────────────────────────────┘  │
 │  ┌────────────────────────────┐  │  │                                      │
-│  │ Feature Engineering        │  │  │  Retention: 2 years                  │
+│  │ Feature Engineering        │  │  │  Retention: raw 90d / agg 2yr        │
 │  ├────────────────────────────┤  │  │  Compression: 10:1 (columnar)        │
 │  │ • rolling_avg_demand_7d    │  │  │  Partitioning: By date + region      │
 │  │ • demand_trend             │  │  │                                      │
@@ -121,7 +125,7 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  ├───────────────────────────────┤  ├───────────────────────────────────┤   │
 │  │ Data Model:                   │  │ Data Model:                       │   │
 │  │   Key: features:{region_id}   │  │   Path: s3://features/            │   │
-│  │   Value: Hash                 │  │          {entity}/{date}/         │   │
+│  │        :{product_type}        │  │          {entity}/{date}/         │   │
 │  │     {                         │  │          features.parquet         │   │
 │  │       "hour_of_day": 14,      │  │                                   │   │
 │  │       "day_of_week": 5,       │  │ Partitioning:                     │   │
@@ -132,13 +136,21 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  │     }                         │  │   • Parquet (columnar)            │   │
 │  │   TTL: 120 seconds            │  │   • Snappy compression            │   │
 │  │                               │  │                                   │   │
-│  │ Configuration:                │  │ Usage:                            │   │
-│  │   • Cluster Mode: 6 nodes     │  │   • Model training (batch)        │   │
-│  │   • Replication: Master+Slave │  │   • Backfill historical features  │   │
-│  │   • Eviction: LRU             │  │   • Feature validation            │   │ 
-│  │   • Memory: 64GB per node     │  │   • Data science exploration      │   │
-│  │   • QPS: 50K reads/s          │  │                                   │   │
+│  │ Also holds (separate keys):   │  │ Usage:                            │   │
+│  │  forecast:{region}:{product}  │  │   • Model training (batch)        │   │
+│  │    :{horizon}      EX 180     │  │   • Backfill historical features  │   │
+│  │  price:{region}:{product}     │  │   • Feature validation            │   │ 
+│  │    EX 60 (±10% jitter)        │  │   • Data science exploration      │   │
+│  │  quote:{quote_id}  EX 150     │  │                                   │   │
 │  │                               │  │ Retention: 2 years                │   │
+│  │ Configuration:                │  │                                   │   │
+│  │   • Cluster: 6 nodes (3M+3R)  │  │                                   │   │
+│  │   • Eviction: LRU             │  │                                   │   │
+│  │   • Memory: 64GB/node, sized  │  │                                   │   │
+│  │     for 150GB 1-yr growth     │  │                                   │   │
+│  │   • Provisioned: 150K ops/s   │  │                                   │   │
+│  │     (peak demand ~15K/s; 10x  │  │                                   │   │
+│  │     headroom = 2-yr growth)   │  │                                   │   │
 │  └───────────────────────────────┘  └───────────────────────────────────┘   │
 │                                                                             │
 │  ┌───────────────────────────────┐  ┌───────────────────────────────────┐   │
@@ -153,13 +165,13 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  │     - max_multiplier          │  │                                   │   │
 │  │     - effective_date          │  │ Metadata (MLflow):                │   │
 │  │                               │  │   • Model version                 │   │
-│  │   • audit_logs                │  │   • Training metrics (MAPE, etc.) │   │
-│  │     - request_id              │  │   • Hyperparameters               │   │
-│  │     - timestamp               │  │   • Feature importance            │   │
-│  │     - region_id               │  │   • Training dataset reference    │   │
-│  │     - computed_price          │  │   • Deployment status             │   │
-│  │     - factors                 │  │                                   │   │
-│  │     - model_version           │  │ Versioning:                       │   │
+│  │   • config_audit              │  │   • Training metrics (MAPE, etc.) │   │
+│  │     - change_id, actor        │  │   • Hyperparameters               │   │
+│  │     - change_type, approver   │  │   • Feature importance            │   │
+│  │     - before/after (JSONB)    │  │   • Training dataset reference    │   │
+│  │     - timestamp               │  │   • Deployment status             │   │
+│  │    (per-DECISION audit lives  │  │                                   │   │
+│  │     in ClickHouse via Kafka)  │  │ Versioning:                       │   │
 │  │                               │  │   • Semantic versioning           │   │
 │  │   • ab_test_configs           │  │   • Immutable artifacts           │   │
 │  │     - experiment_id           │  │   • Rollback capability           │   │
@@ -184,19 +196,23 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  │                     ML Inference Service (ONNX Runtime)                │ │
 │  ├────────────────────────────────────────────────────────────────────────┤ │
 │  │                                                                        │ │
-│  │  Request Flow:                                                         │ │
-│  │  1. Receive inference request (region_id, timestamp)                   │ │
+│  │  Refresh Loop (BACKGROUND — never on the API request path):            │ │
+│  │  1. Forecast Refresher triggers per (region, product) every 60s        │ │
+│  │     (300s for low-demand regions) — ~50 batch inferences/s fleet-wide  │ │
 │  │  2. Fetch features from Redis (online store)                           │ │
-│  │     • Cache hit: ~2ms                                                  │ │
-│  │     • Cache miss: Recompute from Kafka state (slower fallback)         │ │
+│  │     • Feature read: ~2ms                                               │ │
+│  │     • Feature miss: skip cycle, previous forecast stays valid          │ │
+│  │       (forecast TTL 180s = 3 missed cycles before fallback ladder);    │ │
+│  │       alert if 3 consecutive cycles miss for a (region, product)       │ │
 │  │  3. Load model from memory (warm cache)                                │ │
 │  │     • Model loaded on startup                                          │ │
 │  │     • LRU cache: 3 recent versions                                     │ │
-│  │  4. Run inference (XGBoost → ONNX)                                     │ │
+│  │  4. Run batch inference (XGBoost → ONNX), all horizons per call        │ │
 │  │     • Input: 50-100 features                                           │ │
 │  │     • Output: demand_score, confidence                                 │ │
 │  │     • Latency: ~4ms P50, ~8ms P99                                      │ │
-│  │  5. Return forecast with metadata                                      │ │
+│  │  5. Write forecast:{region}:{product}:{horizon} EX 180 to Redis        │ │
+│  │     (the API's Forecast Service only ever READS these keys)            │ │
 │  │                                                                        │ │
 │  │  Model Management:                                                     │ │
 │  │  • A/B Testing: Traffic split between model versions                   │ │
@@ -214,7 +230,8 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │                                                                             │
 └──────────────────────────────────┬──────────────────────────────────────────┘
                                    │
-                                   │ Forecast Result
+                                   │ Forecast (via forecast store —
+                                   │ the layers below READ, never call)
                                    ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                       BUSINESS LOGIC LAYER                                  │
@@ -225,53 +242,57 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  ├────────────────────────────────────────────────────────────────────────┤ │
 │  │                                                                        │ │
 │  │  Inputs:                                                               │ │
-│  │  • Demand forecast (from ML Inference)                                 │ │
-│  │  • Supply metrics (from Feature Store)                                 │ │
-│  │  • Pricing rules (from PostgreSQL)                                     │ │
-│  │  • External factors (weather, events)                                  │ │
+│  │  • Demand forecast (read from the Forecast Store — pre-computed)       │ │
+│  │  • Supply metrics (from Feature Store, same parallel Redis read)       │ │
+│  │  • Pricing rules (from in-pod rule cache, PostgreSQL-backed)           │ │
+│  │  • External factors (weather, events — via features)                   │ │
 │  │                                                                        │ │
 │  │  Pricing Algorithm:                                                    │ │
 │  │  ┌──────────────────────────────────────────────────────────────────┐  │ │
 │  │  │ 1. Base Price Retrieval                                          │  │ │
 │  │  │    base_price = get_base_price(region_id, product_type)          │  │ │
 │  │  │                                                                  │  │ │
-│  │  │ 2. Demand Factor Computation                                     │  │ │
-│  │  │    demand_factor = sigmoid(demand_score - threshold)             │  │ │
-│  │  │    # Maps 0-1 score to multiplier contribution                   │  │ │
+│  │  │ 2. Demand Factor (signed, zero at baseline demand)               │  │ │
+│  │  │    demand_factor = 2*sigmoid(k*(demand_score - d0)) - 1          │  │ │
+│  │  │    # Range [-1,+1]; 0 when demand_score == baseline d0           │  │ │
 │  │  │                                                                  │  │ │
-│  │  │ 3. Supply Factor Computation                                     │  │ │
-│  │  │    supply_factor = 1 / (1 + available_supply / demand)           │  │ │
-│  │  │    # Scarcity increases price                                    │  │ │
+│  │  │ 3. Supply Factor (signed: scarcity > 0, surplus < 0)             │  │ │
+│  │  │    supply_factor = clip(demand / max(supply, eps) - 1, -1, 1)    │  │ │
+│  │  │    # Scarcity raises price; surplus can LOWER it (e.g. -0.12)    │  │ │
 │  │  │                                                                  │  │ │
-│  │  │ 4. Time-of-Day Factor                                            │  │ │
-│  │  │    time_factor = time_multiplier_map[hour_of_day]                │  │ │
-│  │  │    # Peak hours (7-9am, 5-7pm) = 1.2x                            │  │ │
+│  │  │ 4. Time-of-Day Adjustment (signed, small)                        │  │ │
+│  │  │    time_factor = time_adjustment_map[hour_of_day]                │  │ │
+│  │  │    # Peak hours (7-9am, 5-7pm) = +0.2; overnight = -0.1          │  │ │
 │  │  │                                                                  │  │ │
-│  │  │ 5. External Event Factor                                         │  │ │
-│  │  │    event_factor = 1.0 + (nearby_event_score * 0.5)               │  │ │
-│  │  │    # Concert/sports → up to 1.5x                                 │  │ │
+│  │  │ 5. External Event Factor (non-negative)                          │  │ │
+│  │  │    event_factor = nearby_event_score          # range [0, 1]     │  │ │
 │  │  │                                                                  │  │ │
-│  │  │ 6. Composite Surge Multiplier                                    │  │ │
-│  │  │    surge_mult = 1.0 + (                                          │  │ │
-│  │  │      demand_factor * 0.4 +                                       │  │ │
-│  │  │      supply_factor * 0.3 +                                       │  │ │
-│  │  │      time_factor * 0.2 +                                         │  │ │
-│  │  │      event_factor * 0.1                                          │  │ │
-│  │  │    )                                                             │  │ │
+│  │  │ 6. Composite Surge Multiplier (weights per-region config)        │  │ │
+│  │  │    raw_mult = 1.0 + 0.8*demand_factor + 0.5*supply_factor        │  │ │
+│  │  │                   + 0.2*time_factor + 0.3*event_factor           │  │ │
+│  │  │    # Every factor is 0 at neutral conditions -> raw_mult = 1.0   │  │ │
+│  │  │    # (all terms share the same 0-centered scale, so weights      │  │ │
+│  │  │    #  are comparable and the sum is dimensionally consistent)    │  │ │
 │  │  │                                                                  │  │ │
-│  │  │ 7. Apply Business Constraints                                    │  │ │
+│  │  │ 7. Damping + Hysteresis (anti-oscillation; implements the        │  │ │
+│  │  │    FR-4 price-change rate limit)                                 │  │ │
+│  │  │    surge_mult = clip(raw_mult, prev_mult-0.2, prev_mult+0.3)     │  │ │
+│  │  │    # Max change per 60s interval: +0.3 up / -0.2 down            │  │ │
+│  │  │    if abs(surge_mult - prev_mult) < 0.05: keep prev_mult         │  │ │
+│  │  │    # Ignore sub-0.05 wobble -> no flip-flopping at edges         │  │ │
+│  │  │                                                                  │  │ │
+│  │  │ 8. Business Constraints + Final Price                            │  │ │
 │  │  │    surge_mult = clip(surge_mult, min_mult, max_mult)             │  │ │
-│  │  │    # E.g., 1.0 - 3.0 range                                       │  │ │
-│  │  │                                                                  │  │ │
-│  │  │ 8. Final Price Computation                                       │  │ │
-│  │  │    final_price = base_price * surge_mult                         │  │ │
-│  │  │    final_price = round_to_nearest(final_price, 0.25)             │  │ │
+│  │  │    # E.g. 0.8 - 3.0; min < 1.0 enables discount strategies,      │  │ │
+│  │  │    # regulatory caps override max_mult per region                │  │ │
+│  │  │    final_price = round_to_nearest(base_price*surge_mult, 0.25)   │  │ │
 │  │  └──────────────────────────────────────────────────────────────────┘  │ │
 │  │                                                                        │ │
 │  │  Outputs:                                                              │ │
 │  │  • final_price: Absolute price (e.g., $15.75)                          │ │
 │  │  • surge_multiplier: Factor applied (e.g., 1.31x)                      │ │
-│  │  • confidence: Model confidence score                                  │ │
+│  │  • confidence: Forecast confidence (quantile-spread of the model's    │ │
+│  │    prediction interval — narrows for stable regions/horizons)          │ │
 │  │  • factors: Breakdown of contributing factors                          │ │
 │  │    {                                                                   │ │
 │  │      "demand": 0.45,                                                   │ │
@@ -280,13 +301,16 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  │      "weather": 0.08,                                                  │ │
 │  │      "events": 0.10                                                    │ │
 │  │    }                                                                   │ │
+│  │  • quote_id: Handle honored at checkout for 120s (FR-8)                │ │
 │  │  • valid_until: Timestamp when price expires (e.g., 2min TTL)          │ │
 │  │  • trace_id: Correlation ID for debugging                              │ │
 │  │                                                                        │ │
-│  │  Audit Trail:                                                          │ │
-│  │  • Write to PostgreSQL (audit_logs table)                              │ │
-│  │  • Publish to Kafka (pricing-decisions topic)                          │ │
-│  │  • Include: request_id, region, price, factors, model_version          │ │
+│  │  Audit Trail (EVERY served price, cache hits included):                │ │
+│  │  • Publish to Kafka (pricing-decisions topic) → ClickHouse             │ │
+│  │    (cache-hit serves emit a lightweight decision event referencing     │ │
+│  │     the original quote's factors — no gap in the audit trail)          │ │
+│  │  • Include: request_id, quote_id, region, price, factors,              │ │
+│  │    model_version, feature_snapshot_ref (for BA-1 reproducibility)      │ │
 │  │                                                                        │ │
 │  └────────────────────────────────────────────────────────────────────────┘ │
 │                                                                             │
@@ -313,7 +337,15 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  │    Explain a past pricing decision                                     │ │
 │  │                                                                        │ │
 │  │  • POST /api/v1/events                                                 │ │
-│  │    Ingest user/supply events                                           │ │
+│  │    Ingest user/supply events (idempotent via idempotency_key)          │ │
+│  │                                                                        │ │
+│  │  • POST /api/v1/admin/overrides            [Admin API, RBAC-gated]     │ │
+│  │    Freeze surge / pin multiplier / roll back model (FR-9);             │ │
+│  │    global overrides require two-person approval; TTL 24h               │ │
+│  │                                                                        │ │
+│  │  Error Semantics:                                                      │ │
+│  │  • 429 rate-limited; 503 only when ALL fallback tiers exhausted        │ │
+│  │  • Degraded responses are 200 with "degraded": true                    │ │
 │  │                                                                        │ │
 │  │  Caching Strategy:                                                     │ │
 │  │  ┌───────────────────────────────────────────────────────────────── ─┐ │ │
@@ -330,15 +362,26 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  │  │   • Hit Rate: ~95% (combined L1+L2)                               │ │ │
 │  │  │                                                                   │ │ │
 │  │  │ Cache Invalidation:                                               │ │ │
-│  │  │   • TTL-based expiration (primary)                                │ │ │
-│  │  │   • Proactive refresh (background workers)                        │ │ │
-│  │  │   • Event-based invalidation (config changes)                     │ │ │
+│  │  │   • TTL-based expiration (primary), ±10% jitter per key so        │ │ │
+│  │  │     hot keys never expire in synchronized waves                   │ │ │
+│  │  │   • Proactive refresh (background workers re-warm top-N hot       │ │ │
+│  │  │     keys before expiry)                                           │ │ │
+│  │  │   • Event-based invalidation (config/override changes via         │ │ │
+│  │  │     system-events topic; propagates < 5s — the kill switch        │ │ │
+│  │  │     does NOT wait for TTLs)                                       │ │ │
+│  │  │                                                                   │ │ │
+│  │  │ Stampede Protection:                                              │ │ │
+│  │  │   • Per-key request coalescing (singleflight): on a miss, one     │ │ │
+│  │  │     request computes, concurrent requests await its result        │ │ │
+│  │  │   • Bounds compute load to (distinct keys × expiry rate), not     │ │ │
+│  │  │     request rate — critical at surge onset when traffic peaks     │ │ │
 │  │  └───────────────────────────────────────────────────────────────── ─┘ │ │
 │  │                                                                        │ │
 │  │  Rate Limiting:                                                        │ │
 │  │  • Per User: 1000 requests/minute                                      │ │
 │  │  • Per IP: 5000 requests/minute                                        │ │
-│  │  • Global: 50K requests/second (auto-scaling limit)                    │ │
+│  │  • Global: 15K requests/second — just above the 12K/s peak design      │ │
+│  │    load, so shedding starts BEFORE saturation, not at 4x past it       │ │
 │  │  • Algorithm: Token bucket                                             │ │
 │  │                                                                        │ │
 │  │  Response Format:                                                      │ │
@@ -355,11 +398,13 @@ This document provides a comprehensive view of data flows within the Real-Time D
 │  │      "weather": 0.08,                                                  │ │
 │  │      "events": 0.10                                                    │ │
 │  │    },                                                                  │ │
+│  │    "quote_id": "01JH2K9X7QW3",                                         │ │
 │  │    "valid_until": "2026-01-11T10:32:00Z",                              │ │
 │  │    "trace_id": "abc123def456",                                         │ │
 │  │    "model_version": "v42",                                             │ │
 │  │    "cached": false,                                                    │ │
-│  │    "latency_ms": 28                                                    │ │
+│  │    "degraded": false,                                                  │ │
+│  │    "latency_ms": 12                                                    │ │
 │  │  }                                                                     │ │
 │  │                                                                        │ │
 │  └────────────────────────────────────────────────────────────────────────┘ │
@@ -393,18 +438,17 @@ This document provides a comprehensive view of data flows within the Real-Time D
 ```
 User Request → API (2ms) → L1 Cache (hit: 60%)
                          ↓ (miss)
-                         L2 Cache/Redis (hit: 95%)
-                         ↓ (miss)
+                         L2 Cache/Redis (hit: 95% combined)
+                         ↓ (miss, ~250 req/s of 5K/s — coalesced per key)
                          Pricing Engine (compute)
-                           ├─ Forecast Service (8ms)
-                           │  ├─ Feature Store (2ms)
-                           │  └─ ML Inference (4ms)
-                           └─ Rule Engine (3ms)
+                           ├─ Forecast store read (3ms — PRE-COMPUTED;
+                           │  no model inference on this path)
+                           └─ Rule cache read (<1ms, in-pod)
                          ↓
-                         Response (total: ~28ms P50)
+                         Response (total: ~12ms P50 on full miss)
 
 Data Volume: 5K requests/sec sustained, 12K peak
-Latency Target: P99 < 50ms
+Latency Target: P99 < 50ms (budgeted ~35ms)
 ```
 
 ---
@@ -413,14 +457,15 @@ Latency Target: P99 < 50ms
 
 ```
 Kafka Events → Kafka Connect → ClickHouse
-  (7-day retention)              (2-year retention)
+  (7-day retention)              (raw events 90 days;
+                                  aggregates + decision audit 2 years)
                                       ↓
                                  Scheduled Queries
                                       ↓
                                  BI Dashboards
                                  (Grafana, Tableau)
 
-Data Volume: 20K events/sec → 1.7B events/day
+Data Volume: 22K events/sec avg → ~1.9B events/day
 Query Latency: Seconds to minutes (not real-time)
 ```
 
@@ -441,9 +486,32 @@ Canary Deployment (10% → 50% → 100%)
    ↓
 Production Inference
 
-Data Volume: 2 years × 1.7B events/day = 1.2TB training data
+Data Volume: models train on per-minute aggregates, not raw events —
+  200 regions × 3 products × 2 years of minutes ≈ 630M rows ≈ ~130GB
+  (raw events would be ~40TB/2yr; aggregation is what makes weekly
+   retraining cheap enough for spot instances)
 Pipeline Duration: 8 hours (automated)
 ```
+
+---
+
+## End-to-End Freshness Budget
+
+The system's true reaction time from a demand change to a changed served price — each stage's worst case, composed. This is the honest number behind "real-time":
+
+| Stage | Typical | Worst Case | Bound By |
+|-------|---------|------------|----------|
+| Event → Kafka (ingestion) | < 1s | ~5s | FR-1 ingestion SLO |
+| Kafka → feature in Redis (Flink 1-min tumbling window) | ~60s | ~90s | Window close + 30s watermark |
+| Feature → refreshed forecast | ~30s | 60s | Refresher interval (60s) |
+| Forecast → served price | ~10s | ~15s | Cache warmers re-warm hot price keys on the `forecast-updated` event — they do NOT wait for TTL expiry |
+| **Total: demand spike → new served price** | **~2 min** | **< 3 min** | **Propagation NFR (NFR-1)** |
+
+Why the last stage is seconds, not the 60s price TTL: *hot* keys (served from cache) are proactively re-warmed when a new forecast lands; *cold* keys have no cached price at all, so their next request computes directly from the latest forecast. The 60s TTL is only a backstop for keys that stop being warmed mid-lifecycle.
+
+Two paths deliberately bypass this chain:
+- **Manual overrides / kill switch (FR-9)**: propagate via `system-events` in **< 5 seconds** — safety never waits for the ML pipeline
+- **Known events** (concerts, holidays): rule-based adjustments are configured ahead of time, so the price is already right when the spike arrives
 
 ---
 
@@ -452,11 +520,13 @@ Pipeline Duration: 8 hours (automated)
 | Metric | Current (Q1 2026) | 1-Year Projection | 2-Year Projection |
 |--------|-------------------|-------------------|-------------------|
 | **API Requests** | 5K/s | 15K/s (3x) | 50K/s (10x) |
-| **Kafka Events** | 20K/s | 60K/s | 200K/s |
+| **Kafka Events** | 22K/s | 60K/s | 200K/s |
 | **Redis Storage** | 50GB | 150GB | 500GB |
-| **PostgreSQL** | 500GB | 1.5TB | 5TB |
-| **ClickHouse** | 10TB | 30TB | 100TB |
+| **PostgreSQL** | 50GB | 150GB | 500GB |
+| **ClickHouse** | 15TB | 40TB | 120TB |
 | **S3 (Models + Features)** | 5TB | 15TB | 50TB |
+
+*PostgreSQL stays small by design — it holds rules, configs, and config audit only; per-decision audit scales with traffic and therefore lives in ClickHouse (columnar, cheap at billions of rows).*
 
 ---
 

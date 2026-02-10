@@ -126,7 +126,7 @@ Kafka Stream → Feature Computation → Online Model Update → Model Registry
 
 ### 6. Multi-Region Active-Active Deployment
 
-**Current State:** Regional isolation with manual failover
+**Current State:** Regional isolation with DNS-triggered standby failover in base-price mode (see [Failure Scenarios #6](failure-scenarios.md)) — the standby serves static prices until state warms
 
 **Proposed Enhancement:**
 - **Active-Active across 3+ regions** with real-time replication
@@ -145,21 +145,23 @@ Kafka Stream → Feature Computation → Online Model Update → Model Registry
 
 ---
 
-### 7. Event-Driven Pricing with Apache Flink
+### 7. Complex Event Processing (CEP) on Flink
 
-**Current State:** Kafka + custom consumers for stream processing
+**Current State:** Flink performs windowed aggregation and feature engineering (see [Data Flow](../architecture/data-flow.md)) — plain windows, no pattern detection
 
 **Proposed Enhancement:**
-- **Apache Flink** for complex event processing (CEP)
-- **Event-time windowing** with late-arrival handling
-- **Stateful stream processing** for feature aggregation
+- **FlinkCEP pattern detection** for demand-surge *signatures* (e.g., search-spike-then-booking-spike sequences that precede surges by several minutes)
+- **Pattern-triggered pre-emptive forecast refresh**: detected signatures trigger an immediate out-of-cycle refresh instead of waiting for the 60s interval
+- **Anomaly patterns**: sudden cancel-rate spikes, coordinated bot-like searches
 
 **Business Value:**
-- Exactly-once semantics guarantee
-- Sub-second event-to-pricing latency
-- Simplified streaming pipeline (less custom code)
+- Cuts effective reaction time for the sharpest demand spikes below the standard freshness budget
+- Earlier fraud/abuse signal for the ingestion layer
 
 **Flink Features Leveraged:**
+- `CEP.pattern()` API with event-time ordering (reuses the existing 30s watermark strategy)
+- Keyed state per (region, product) — same keying as current aggregations
+- Side outputs for matched patterns → `demand-signals` topic
 
 ---
 
@@ -209,11 +211,11 @@ Kafka Stream → Feature Computation → Online Model Update → Model Registry
 
 ### 10. Service Mesh (Istio) for Observability
 
-**Current State:** Application-level instrumentation
+**Current State:** Application-level instrumentation; mTLS is configured per-service (see [Security Architecture](../architecture/high-level.md))
 
 **Proposed Enhancement:**
 - **Istio service mesh** for traffic management
-- **Automatic mutual TLS** (mTLS) between services
+- **Automated mTLS certificate rotation and policy management** (replacing today's per-service configuration)
 - **Advanced traffic routing** (canary, blue-green)
 
 **Features:**
@@ -359,25 +361,25 @@ High demand predicted at Airport (10am-11am)
 
 ### 18. Zero-Trust Security Architecture
 
-**Current State:** VPC-based network isolation
+**Current State:** VPC isolation plus per-service mTLS and SPIFFE/SPIRE workload identity (already in the [security design](../architecture/high-level.md))
 
 **Proposed Enhancement:**
-- **Zero-trust principles** (never trust, always verify)
-- **Mutual TLS (mTLS)** for all service-to-service communication
-- **Workload identity** (SPIFFE/SPIRE)
+- **Policy-as-code authorization** (OPA) evaluated per request, not per network location
+- **Continuous verification**: short-lived credentials everywhere, no standing service trust
+- **Least-privilege data access**: per-service scoped database/Kafka ACLs with automated drift detection
 
 ---
 
 ## Testing & Validation
 
-### 19. Shadow Mode for Model Validation
+### 19. Historical Replay Harness for Model Validation
 
-**Current State:** A/B testing with live traffic
+**Current State:** Live-traffic shadow mode and A/B testing are already part of the model-management design (see [Data Flow](../architecture/data-flow.md)); shadow mode requires waiting for live traffic to accumulate
 
 **Proposed Enhancement:**
-- **Shadow mode**: New model runs in parallel, results logged but not served
-- **Offline replay**: Historical requests replayed against new model
-- **Comparison dashboards**: Side-by-side performance metrics
+- **Offline replay**: Replay weeks of historical requests from ClickHouse against a candidate model in minutes
+- **Counterfactual pricing analysis**: What *would* prices have been, and where would caps/damping have engaged?
+- **Comparison dashboards**: Side-by-side vs. the incumbent across regions, hours, and demand regimes before any live exposure
 
 **Business Value:**
 - Risk-free model validation
@@ -399,45 +401,56 @@ High demand predicted at Airport (10am-11am)
 
 ## Roadmap Summary
 
-### Short-Term (Q1-Q2 2026)
-- ✅ Multi-region active-active deployment
-- ✅ Deep learning for long-term forecasts
+All items below are planned, not shipped.
 
-### Medium-Term (Q3-Q4 2026)
-- ✅ Reinforcement learning pricing
-- ✅ Event-driven pricing with Flink
-- ✅ Personalized pricing segments
+### Short-Term (Q4 2026 - Q1 2027)
+- Historical replay harness for model validation
+- Multi-region active-active deployment
+- Feature store enhancements (drift monitoring, versioning)
 
-### Long-Term (2027+)
-- ✅ Online learning & real-time updates
-- ✅ Serverless inference
-- ✅ Real-time OLAP with Druid
-- ✅ Regulatory-aware pricing engine
-- ✅ Feature store enhancements
-- ✅ Data observability platform
+### Medium-Term (2027)
+- Deep learning for long-term forecasts
+- CEP-based pre-emptive forecast refresh (Flink)
+- Personalized pricing segments (pending compliance review)
+- Demand shaping incentives
+
+### Long-Term (2028+)
+- Reinforcement learning pricing
+- Online learning & real-time updates
+- Serverless inference
+- Real-time OLAP with Druid
+- Regulatory-aware pricing engine
+- Data observability platform
 
 ---
 
 ## Prioritization Matrix
 
+Priorities map to the roadmap above: P0 = short-term, P1 = medium-term, P2 = long-term, P3 = research.
+
 | Improvement | Business Impact | Technical Complexity | ROI | Priority |
 |-------------|----------------|---------------------|-----|----------|
+| Historical Replay Harness | Medium | Low | High | P0 |
 | Multi-Region Active-Active | High | Medium | High | P0 |
-| Reinforcement Learning Pricing | High | High | High | P0 |
-| Online Learning | Medium | High | Medium | P1 |
-| Personalized Pricing | High | Medium | High | P0 |
-| Serverless Inference | Medium | Medium | High | P1 |
-| Real-Time OLAP | Medium | Medium | Medium | P2 |
+| Feature Store Enhancements | Medium | Low | High | P0 |
+| Personalized Pricing | High | Medium | High | P1 |
 | Demand Shaping Incentives | Medium | Low | High | P1 |
+| CEP Pre-emptive Refresh | Medium | Medium | Medium | P1 |
+| Reinforcement Learning Pricing | High | High | Medium | P2 |
+| Online Learning | Medium | High | Medium | P2 |
+| Serverless Inference | Medium | Medium | Medium | P2 |
+| Real-Time OLAP | Medium | Medium | Medium | P2 |
 | Bayesian Uncertainty | Low | High | Low | P3 |
 
 ---
 
 ## Technology Radar
 
-### Adopt (Ready for Production)
+### Adopt (already in the current design)
 - Apache Flink for stream processing
 - Feast for feature store
+
+### Adopt (next in line)
 - Istio for service mesh
 
 ### Trial (Pilot Projects)

@@ -68,8 +68,8 @@ This document describes the high-level architecture of the Real-Time Demand Fore
            │              │                              │                │
            ▼              ▼                              ▼                ▼
 ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐ ┌─────────────────┐
-│ PRICING ENGINE   │ │ FORECAST SERVICE │ │ FEATURE STORE    │ │ RULE ENGINE     │
-│  (gRPC Service)  │ │  (gRPC Service)  │ │  (Redis Cluster) │ │  (PostgreSQL)   │
+│ PRICING ENGINE   │ │ FORECAST SERVICE │ │ FEATURE STORE    │ │ RULE SERVICE    │
+│  (gRPC Service)  │ │  (gRPC Service)  │ │  (Redis Cluster) │ │  (PG-backed)    │
 │ - Apply Rules    │ │ - Get Forecast   │ │ - Online Store   │ │ - Min/Max Caps  │
 │ - Surge Calc     │ │ - Multi-Horizon  │ │ - Feature Fetch  │ │ - Region Rules  │
 │ - Explainability │ │ - Confidence     │ │ - TTL Management │ │ - A/B Config    │
@@ -95,15 +95,15 @@ This document describes the high-level architecture of the Real-Time Demand Fore
            │         └──────────────────────────────────────────────┘    │
            │                                                             │
            ├─────────────────────────────────────────────────────────────┘
-           │ Write Audit Logs
+           │ Audit (config → PG; decisions → Kafka → ClickHouse)
            ▼
 ┌──────────────────────────────────────────────────────────────────────── ──┐
 │                        AUDIT & METADATA STORE                             │
-│                           (PostgreSQL)                                    │
-│  - Pricing Decisions Log                                                  │
-│  - API Request History                                                    │
-│  - Model Inference Metadata                                               │
-│  - Configuration Changes                                                  │
+│        PostgreSQL (config audit) + ClickHouse (decision audit)            │
+│  - Pricing Decisions → Kafka → ClickHouse (up to 432M rows/day —          │
+│    far too hot for OLTP; see Data Storage Strategy for the math)          │
+│  - Configuration & Rule Changes → PostgreSQL (low volume, ACID)           │
+│  - Model Deployment Metadata → PostgreSQL                                 │
 └───────────────────────────────────────────────────────────────────────────┘
 
 
@@ -138,7 +138,7 @@ This document describes the high-level architecture of the Real-Time Demand Fore
 │  - demand-signals (aggregated demand metrics)                             │
 │  - pricing-decisions (audit trail)                                        │
 │                                                                           │
-│  Partitions: By region_id for parallel processing                         │
+│  Partitions: By region_id, 12/topic; hot regions sub-keyed (data-flow)    │
 │  Replication: Factor 3 for durability                                     │
 └─────────────┬──────────────────────────────┬──────────────────────── ─────┘
               │                              │
@@ -177,7 +177,7 @@ This document describes the high-level architecture of the Real-Time Demand Fore
 │  5. Model Registration (MLflow → Model Registry)                          │
 │  6. Canary Deployment (10% traffic → gradual rollout)                     │
 │                                                                           │
-│  Schedule: Weekly (Sunday 2am UTC)                                        │
+│  Schedule: Weekly, in each super-region's lowest-traffic window           │
 │  Infrastructure: Spot instances (cost optimization)                       │
 └───────────────────────────────────────────────────────────────────────────┘
 
@@ -208,14 +208,16 @@ This document describes the high-level architecture of the Real-Time Demand Fore
 │  - Distributed Tracing (end-to-end request flow)                          │
 │  - Latency Breakdown (per service hop)                                    │
 │  - Error Propagation Tracking                                             │
-│  - Sampling (1% of successful, 100% of errors)                            │
+│  - Sampling: 1% baseline; 100% of errors and slow requests (>100ms)       │
 └───────────────────────────────────────────────────────────────────────────┘
 
 ┌───────────────────────────────────────────────────────────────────── ─────┐
 │                       ALERTING (PagerDuty)                                │
-│  - SLA Violations (P99 latency > 50ms)                                    │
+│  - SLO Violations (P99 latency > 50ms)                                    │
 │  - Error Rate Spikes (> 1%)                                               │
-│  - Model Accuracy Degradation (MAPE > 20%)                                │
+│  - Price Sanity: >20% of quotes at max cap for 5 min, or regional mean    │
+│    surge jump >50% vs 1h baseline — catches bad models in MINUTES         │
+│  - Model Accuracy: 7-day rolling MAPE > 18% for 3 consecutive days        │
 │  - Infrastructure Issues (pod crashes, OOM)                               │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -239,47 +241,67 @@ This document describes the high-level architecture of the Real-Time Demand Fore
    - product_type: "standard_ride"
    ↓
 5. [PARALLEL] Pricing API calls:
-   a Forecast Service (gRPC) → Get demand forecast
-      - Forecast Service → ML Inference → XGBoost Model
-      - ML Inference → Feature Store (Redis) → Fetch features
-      - Return: {demand_score: 0.87, confidence: 0.94}
+   a Forecast Service (gRPC) → Read latest PRE-COMPUTED forecast
+      - Single Redis read: forecast:sg-central:standard:5min
+      - Forecasts are refreshed every 60s by the background
+        Forecast Refresher (see below) — NO model inference
+        happens on the request path
+      - Return: {demand_score: 0.87, confidence: 0.94, computed_at: ...}
    
-   b Rule Engine (PostgreSQL) → Get pricing rules
-      - Return: {base_price: 12.0, min_multiplier: 1.0, max_multiplier: 3.0}
+   b Rule Cache (in-pod, backed by PostgreSQL) → Get pricing rules
+      - Return: {base_price: 12.0, min_multiplier: 0.8, max_multiplier: 3.0}
+
+   c Feature Store (Redis) → Current supply snapshot
+      - available_drivers, utilization (for the supply factor)
    ↓
 6. Pricing Engine computes optimal price:
    - surge_multiplier = f(demand_score, supply_score, rules)
+     with per-interval damping (see Data Flow: Pricing Algorithm)
    - final_price = base_price * surge_multiplier
    - factor_breakdown = {demand: 0.45, supply: -0.12, ...}
    ↓
-7. Write audit log (async, non-blocking):
-   - PostgreSQL: pricing_decisions table
-   - Kafka: pricing-decisions topic
+7. Write decision audit (async, non-blocking):
+   - Kafka: pricing-decisions topic → ClickHouse (every served price,
+     including cache hits, is audited — see Data Storage Strategy)
    ↓
-8. Cache result (async, non-blocking):
-   - Redis: SET price:sg-central:standard EX 60 {price_data}
+8. Cache result + store quote (async, non-blocking):
+   - Redis: SET price:sg-central:standard EX 60 {price_data}  (TTL ±10% jitter)
+   - Redis: SET quote:{quote_id} EX 150 {price, context}      (for FR-8 checkout validation)
    ↓
 9. Return response to client:
    {
      "price": 15.75,
      "surge_multiplier": 1.31,
+     "quote_id": "01JH2K...",
      "valid_until": "2026-01-11T10:32:00Z",
      "factors": {...},
      "trace_id": "abc123"
    }
 ```
 
-**Latency Budget Breakdown:**
+**Latency Budget Breakdown (cache-miss path):**
 - API Gateway: 2ms
-- Pricing API processing: 5ms
-- Forecast Service (gRPC call): 8ms
-  - Redis feature fetch: 2ms
-  - Model inference: 4ms
-  - Network + serialization: 2ms
-- Rule Engine query: 3ms
-- Pricing computation: 2ms
+- Pricing API processing: 3ms
+- [parallel] Forecast store read (gRPC + Redis): 3ms | Supply features (Redis): 1ms | Rule cache: <1ms → max = 3ms
+- Pricing computation (incl. damping lookup): 2ms
 - Response serialization: 2ms
-- **Total P50: ~22ms, P99: ~45ms** ✅
+- **Total P50: ~12ms; P99: ~35ms** (budget 50ms — headroom absorbs GC pauses, retries, and tail effects; parallel calls contribute max(), not sum())
+
+### Background Forecast Refresh Loop
+
+The component that makes pre-computed serving possible (satisfies FR-3):
+
+```
+Every 60s (high-demand regions) / 300s (others), per (region, product):
+1. Forecast Refresher reads latest features from Feature Store
+2. Batch ML inference (ONNX): all horizons in one call (~50 inferences/s
+   fleet-wide: 200 regions × 3 products × 5 horizons / 60s)
+3. Write forecasts to Redis: forecast:{region}:{product}:{horizon} EX 180
+4. Emit forecast-updated event (observability + cache warmers)
+
+Failure mode: if a refresh cycle fails, the previous forecast remains
+valid (TTL 180s = 3 missed cycles) before the fallback ladder engages.
+```
 
 ---
 
@@ -324,12 +346,13 @@ This document describes the high-level architecture of the Real-Time Demand Fore
    - demand_trend (current vs. historical)
    - seasonality_score (hourly patterns)
    ↓
-7. Write to Feature Store:
-   - Redis: HMSET features:sg-central {...} EX 120
+7. Write to Feature Store (idempotent — replayed events overwrite with identical values):
+   - Redis: HMSET features:sg-central:standard_ride {...} EX 120
    - S3 (offline): Parquet files for training
    ↓
 8. Feature Store serves:
-   - ML Inference Service (online predictions)
+   - Forecast Refresher (background batch inference)
+   - Pricing Engine (supply snapshot on the request path)
    - Training Pipeline (offline batch)
 ```
 
@@ -338,21 +361,21 @@ This document describes the high-level architecture of the Real-Time Demand Fore
 ## Data Storage Strategy
 
 ### Hot Data (Redis)
-- **Use Case**: Real-time feature serving, pricing cache
-- **TTL**: 30-120 seconds
-- **Size**: ~50GB (top 20% most-accessed data)
+- **Use Case**: Real-time feature serving, forecast store, price/quote cache
+- **TTL**: 30-180 seconds (features 120s, forecasts 180s, prices 60s, quotes 150s)
+- **Size**: ~50GB (features + forecasts + price/quote entries across active regions)
 - **Eviction**: LRU policy
 
 ### Warm Data (PostgreSQL)
-- **Use Case**: Pricing rules, metadata, audit logs (recent 30 days)
+- **Use Case**: Pricing rules, configs, model deployment metadata, config/rule-change audit
 - **Backup**: Daily snapshots, point-in-time recovery
-- **Size**: ~500GB
-- **Queries**: Indexed on region_id, timestamp
+- **Size**: ~50GB — deliberately small. Decision-level audit does NOT live here: at 5K decisions/s that would be ~432M rows/day (>1TB per 30 days), so per-decision audit flows Kafka → ClickHouse instead
+- **Queries**: Indexed on region_id, effective_date
 
 ### Cold Data (ClickHouse / BigQuery)
-- **Use Case**: Historical analytics, model training data
-- **Retention**: 2 years
-- **Size**: ~10TB
+- **Use Case**: Historical analytics, decision-level audit trail, model training data
+- **Retention**: Raw events 90 days; aggregates and pricing decisions 2 years
+- **Size**: ~15TB (raw events ~60GB/day compressed × 90 days ≈ 5.4TB; decision audit ~11GB/day compressed × 2 years ≈ 8TB; aggregates are small)
 - **Compression**: Columnar storage (10:1 ratio)
 
 ### Archive (S3 Glacier)
@@ -441,15 +464,17 @@ spec:
 
 ## Capacity Planning
 
-### Current Scale (as of Q1 2026)
+### Design Load (derived in [Capacity Derivation](../docs/problem-statement.md))
 
-| Component | Current | Peak | Headroom |
-|-----------|---------|------|----------|
+| Component | Sustained | Peak | Peak Factor |
+|-----------|-----------|------|-------------|
 | **API Requests** | 5K/s | 12K/s | 2.4x |
-| **Kafka Events** | 20K/s | 50K/s | 2.5x |
-| **Redis QPS** | 50K/s | 120K/s | 2.4x |
-| **PostgreSQL QPS** | 5K/s | 8K/s | 1.6x |
-| **ML Inference** | 4K/s | 10K/s | 2.5x |
+| **Kafka Events** | 22K/s | 50K/s | 2.3x |
+| **Redis Ops** | 6K/s | 15K/s | 2.5x |
+| **PostgreSQL QPS** | 200/s | 500/s | 2.5x |
+| **ML Inference (background refresher)** | 50/s | 200/s | 4x |
+
+Notes: PostgreSQL QPS is low because rules are cached in-pod (60s TTL) and decision audit bypasses it entirely. ML inference is off the request path — its load is `regions × products × horizons / refresh interval`, independent of API traffic; the 95% combined cache hit rate means only ~250/s of API requests even reach the pricing computation. Redis demand dropped ~10x when inference left the request path (no more per-request feature fetches); the cluster is nonetheless provisioned at ~150K ops/s — headroom that covers the 2-year 10x growth projection without resizing.
 
 ### Infrastructure Cost (Monthly)
 
@@ -468,13 +493,15 @@ spec:
 
 ### Backup Strategy
 - **Database**: Daily full backup, 5-minute PITR
-- **Redis**: Daily RDB snapshot
+- **Redis**: No backups — intentionally. All Redis data is cache with 30-180s TTLs; after total loss it is rebuilt within ~5 minutes by the Forecast Refresher and Flink replay from Kafka. Snapshotting a cache whose contents expire in minutes would be cargo-cult DR.
 - **Kafka**: Topic replication (3x), retention 7 days
 - **Models**: Versioned in S3 with immutability
 
-### Recovery Objectives
-- **RTO (Recovery Time Objective)**: 15 minutes
-- **RPO (Recovery Point Objective)**: 5 minutes (database), 1 minute (events)
+### Recovery Objectives (scoped — these are different failure domains)
+- **Pod/AZ failover**: < 30 seconds, automatic (K8s + load balancer) — this is the NFR-3 "automatic failover" target
+- **Database primary failover**: 1-2 minutes (managed RDS/Cloud SQL promotion)
+- **Full region loss**: RTO 15 minutes (DNS failover + standby warm-up)
+- **RPO**: 5 minutes (database), 1 minute (events)
 
 ### Failover Procedure
 1. DNS failover to healthy region (Route53 health checks)

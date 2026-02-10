@@ -15,21 +15,23 @@ Designed with **distributed systems best practices**, **event-driven architectur
 ## Key Capabilities
 
 ### Real-Time Processing
-- **Sub-second demand forecasting** with minute-level granularity
-- **Event-driven architecture** processing xxxK+ events/second
-- **Streaming feature computation** with exactly-once semantics
-- **Low-latency ML inference** (P99 < xxxms)
+- **Minute-granularity demand forecasting**, refreshed every 60 seconds by a background forecast loop
+- **Event-driven architecture** processing 50K+ events/second at peak
+- **Streaming feature computation** with effectively-once semantics (at-least-once delivery + idempotent sinks)
+- **Low-latency ML inference** (P99 < 10ms, off the request path)
 
 ### Dynamic Pricing Engine
 - **Rule-based pricing optimization** with configurable constraints
-- **Multi-factor price computation** (demand, supply, seasonality, events)
+- **Multi-factor price computation** (demand, supply, seasonality, events) with anti-oscillation damping
+- **Quote integrity** — every price carries a `quote_id` honored at checkout (120s validity)
+- **Kill switch & manual overrides** propagating in < 5 seconds, independent of the ML pipeline
 - **A/B testing framework** for pricing strategies
 - **Explainable pricing decisions** with audit trails
 
 ### Enterprise-Grade Reliability
 - **99.9% availability** with graceful degradation
 - **Circuit breakers** and fallback mechanisms
-- **Multi-region deployment** support
+- **Region-isolated deployments** with DNS-based failover (full active-active on the roadmap)
 - **Comprehensive observability** (metrics, logs, traces)
 
 ### ML Operations
@@ -42,11 +44,11 @@ Designed with **distributed systems best practices**, **event-driven architectur
 
 ## Business Use Cases
 
-| Industry | Use Case | Key Benefit |
-|----------|----------|-------------|
-| **Ride-Hailing** | Surge pricing during peak hours | xxx% revenue optimization |
-| **Hospitality** | Hotel room dynamic pricing | xxx% occupancy improvement |
-| **E-Commerce** | Flash sale & inventory pricing | xxx% margin improvement |
+| Industry | Use Case | Target Benefit (design goal) |
+|----------|----------|------------------------------|
+| **Ride-Hailing** | Surge pricing during peak hours | 15-25% revenue lift during peaks |
+| **Hospitality** | Hotel room dynamic pricing | 10-15% occupancy improvement |
+| **E-Commerce** | Flash sale & inventory pricing | 5-10% margin improvement |
 | **Food Delivery** | Demand-based delivery fees | Balanced supply-demand |
 
 ---
@@ -82,9 +84,9 @@ Designed with **distributed systems best practices**, **event-driven architectur
 - **Kafka Connect** for data integration
 
 **Data Storage**
-- **Redis** - Hot cache for features and pricing (in-memory)
-- **PostgreSQL** - Metadata, configs, audit logs (OLTP)
-- **ClickHouse** / BigQuery - Analytics and historical data (OLAP)
+- **Redis** - Hot cache for features, forecasts, prices, and quotes (in-memory)
+- **PostgreSQL** - Metadata, configs, config/rule-change audit (OLTP; per-decision audit lives in ClickHouse)
+- **ClickHouse** / BigQuery - Analytics, decision audit trail, historical data (OLAP)
 - **S3** / MinIO - Model artifacts and backups
 
 **ML & Forecasting**
@@ -113,12 +115,13 @@ Designed with **distributed systems best practices**, **event-driven architectur
 
 | Metric | Target | Rationale |
 |--------|--------|-----------|
-| **API Latency (P99)** | < 50ms | Real-time pricing SLA |
+| **API Latency (P99)** | < 50ms | Real-time pricing SLO |
 | **Throughput** | 10K requests/sec | Peak load handling |
 | **Availability** | 99.9% | Mission-critical service |
-| **Data Freshness** | < 1 minute | Accurate demand signals |
+| **Feature Freshness** | < 1 minute | Accurate demand signals |
+| **Price Propagation** | < 3 min worst case | Demand spike → served price, end-to-end |
 | **Model Inference** | < 10ms | Low-latency ML pipeline |
-| **Event Processing** | Exactly-once | Financial accuracy |
+| **Event Processing** | Effectively-once | Idempotent sinks over at-least-once delivery |
 
 ---
 
@@ -183,8 +186,8 @@ locust -f tests/load/pricing_load_test.py
 
 ### 2. **Hybrid Feature Store**
 - Online store (Redis) for low-latency serving
-- Offline store (BigQuery) for model training
-- Feast for feature consistency
+- Offline store (S3 + Parquet) for model training
+- Feast for online/offline feature consistency
 
 ### 3. **Lightweight ML Models**
 - Tree-based models (XGBoost) over deep learning
@@ -197,29 +200,40 @@ locust -f tests/load/pricing_load_test.py
 - Stale data tolerance with TTL policies
 
 ### 5. **Multi-Layer Caching**
-- L1: Application memory cache (LRU)
-- L2: Redis distributed cache
-- L3: Database with read replicas
+- L1: Application memory cache (LRU, per pod)
+- L2: Redis distributed cache (shared)
+- On full miss: recompute from the pre-computed forecast store + in-pod rule cache (request-coalesced)
 
 ---
 
-### Get Demand Forecast
+## API Examples
 
 ```bash
-curl http://localhost:8000/api/v1/forecast/demand?region_id=sg-central&horizon=60
+# Compute a dynamic price
+curl -X POST http://localhost:8000/api/v1/pricing/compute \
+  -H "Content-Type: application/json" \
+  -d '{"region_id": "sg-central", "product_type": "standard_ride"}'
+
+# Get a demand forecast
+curl "http://localhost:8000/api/v1/forecast/demand?region_id=sg-central&horizon=60"
+
+# Explain a past pricing decision
+curl "http://localhost:8000/api/v1/pricing/explain?request_id=abc123"
 ```
 
 ---
 
-## Performance Benchmarks
+## Performance Targets
+
+Design-phase latency budgets, to be validated with locust load tests (see Testing Strategy):
 
 | Operation | P50 | P95 | P99 | Throughput |
 |-----------|-----|-----|-----|------------|
-| Price Compute | xxxms | xxxms | xxxms | xxxK req/s |
-| Forecast Fetch | xxxms | xxxms | xxxms | xxxK req/s |
-| Feature Retrieval | xxxms | xxxms | xxxms | xxxK req/s |
+| Price Compute (cache miss) | 12ms | 25ms | 45ms | 10K req/s |
+| Forecast Fetch (from store) | 3ms | 6ms | 10ms | 10K req/s |
+| Feature Retrieval | 1ms | 3ms | 5ms | 150K ops/s (provisioned) |
 
-*Tested on: AWS xxx instances*
+*Targets assume c6i.2xlarge-class instances; numbers are budgets, not measurements.*
 
 ---
 
@@ -239,14 +253,14 @@ curl http://localhost:8000/api/v1/forecast/demand?region_id=sg-central&horizon=6
 
 ### Alerting
 - PagerDuty integration for critical alerts
-- SLA breach notifications
+- SLO breach notifications
 - Anomaly detection on key metrics
 
 ---
 
 ## Testing Strategy
 
-### Unit Tests (xxx% coverage target)
+### Unit Tests (85% coverage target)
 - Business logic validation
 - Model inference correctness
 - Feature computation accuracy
@@ -257,8 +271,8 @@ curl http://localhost:8000/api/v1/forecast/demand?region_id=sg-central&horizon=6
 - Kafka producer/consumer pipelines
 
 ### Load Tests
-- Sustained load: xxxK req/s for 1 hour
-- Burst traffic: xxxK req/s for 5 minutes
+- Sustained load: 10K req/s for 1 hour
+- Burst traffic: 25K req/s for 5 minutes
 - Chaos engineering with failure injection
 
 ---
@@ -325,7 +339,7 @@ MIT License - see LICENSE file for details
 
 ## Author
 
-**[Md. Nayeem Khan]**  
+**Md. Nayeem Khan**  
 Senior Software Engineer
 
 - LinkedIn: [linkedin.com/in/mdnayeemkhan/](https://linkedin.com/in/mdnayeemkhan/)

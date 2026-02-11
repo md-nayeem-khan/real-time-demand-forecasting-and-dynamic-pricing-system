@@ -1,0 +1,17 @@
+{
+  "type": "record",
+  "name": "SupplyEvent",
+  "namespace": "com.pricing.events",
+  "doc": "A supply-side (driver / host / courier) availability heartbeat.",
+  "fields": [
+    {"name": "event_id", "type": "string"},
+    {"name": "region_id", "type": "string"},
+    {"name": "product_type", "type": "string", "default": "standard_ride"},
+    {"name": "event_time", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+    {"name": "ingested_at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+    {"name": "driver_hash", "type": "string"},
+    {"name": "status", "type": "string"},
+    {"name": "idempotency_key", "type": ["null", "string"], "default": null},
+    {"name": "metadata", "type": {"type": "map", "values": "string"}, "default": {}}
+  ]
+}

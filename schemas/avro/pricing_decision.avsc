@@ -1,0 +1,23 @@
+{
+  "type": "record",
+  "name": "PricingDecision",
+  "namespace": "com.pricing.events",
+  "doc": "Audit record for every served price (cache hits included). Produced by the pricing API (issue #13+), consumed by ClickHouse.",
+  "fields": [
+    {"name": "request_id", "type": "string"},
+    {"name": "quote_id", "type": "string"},
+    {"name": "region_id", "type": "string"},
+    {"name": "product_type", "type": "string"},
+    {"name": "decided_at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+    {"name": "base_price", "type": "double"},
+    {"name": "surge_multiplier", "type": "double"},
+    {"name": "final_price", "type": "double"},
+    {"name": "demand_score", "type": ["null", "double"], "default": null},
+    {"name": "confidence", "type": ["null", "double"], "default": null},
+    {"name": "factors", "type": {"type": "map", "values": "double"}, "default": {}},
+    {"name": "model_version", "type": ["null", "string"], "default": null},
+    {"name": "feature_snapshot_ref", "type": ["null", "string"], "default": null},
+    {"name": "cached", "type": "boolean", "default": false},
+    {"name": "degraded", "type": "boolean", "default": false}
+  ]
+}

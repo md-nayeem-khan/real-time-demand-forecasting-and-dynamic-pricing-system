@@ -1,0 +1,17 @@
+{
+  "type": "record",
+  "name": "UserEvent",
+  "namespace": "com.pricing.events",
+  "doc": "A rider/customer action. Raw user ids never reach Kafka: user_hash is an HMAC.",
+  "fields": [
+    {"name": "event_id", "type": "string", "doc": "Time-ordered unique id assigned by the ingestion API"},
+    {"name": "event_type", "type": "string", "doc": "search | view | booking | cancel (validated by the API; a string, not an enum, so new values stay BACKWARD compatible)"},
+    {"name": "region_id", "type": "string"},
+    {"name": "product_type", "type": "string", "default": "standard_ride"},
+    {"name": "event_time", "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "When the action happened (client clock, validated against server time)"},
+    {"name": "ingested_at", "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "Server receive time"},
+    {"name": "user_hash", "type": "string"},
+    {"name": "idempotency_key", "type": ["null", "string"], "default": null},
+    {"name": "metadata", "type": {"type": "map", "values": "string"}, "default": {}}
+  ]
+}

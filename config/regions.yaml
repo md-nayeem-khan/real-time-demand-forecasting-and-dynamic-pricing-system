@@ -1,0 +1,11 @@
+# Local/dev reference regions (seeded into PostgreSQL by scripts/seed_dev_data.py, used by the
+# synthetic data generator and the feature-quality monitor when no database is reachable).
+regions:
+  - { region_id: sg-central,  name: Singapore Central, country_code: SG, timezone: Asia/Singapore, latitude: 1.2897,  longitude: 103.8501, tier: hot,      base_demand: 900, refresh: 60 }
+  - { region_id: sg-east,     name: Singapore East,    country_code: SG, timezone: Asia/Singapore, latitude: 1.3236,  longitude: 103.9273, tier: standard, base_demand: 420, refresh: 60 }
+  - { region_id: kl-central,  name: Kuala Lumpur,      country_code: MY, timezone: Asia/Kuala_Lumpur, latitude: 3.1390, longitude: 101.6869, tier: hot,    base_demand: 700, refresh: 60 }
+  - { region_id: jkt-south,   name: Jakarta South,     country_code: ID, timezone: Asia/Jakarta,   latitude: -6.2615, longitude: 106.8106, tier: standard, base_demand: 380, refresh: 300 }
+  - { region_id: bkk-central, name: Bangkok Central,   country_code: TH, timezone: Asia/Bangkok,   latitude: 13.7563, longitude: 100.5018, tier: standard, base_demand: 520, refresh: 300 }
+  - { region_id: dhk-gulshan, name: Dhaka Gulshan,     country_code: BD, timezone: Asia/Dhaka,     latitude: 23.7925, longitude: 90.4078,  tier: low,      base_demand: 150, refresh: 300 }
+products:
+  - { product_type: standard_ride, name: Standard Ride }

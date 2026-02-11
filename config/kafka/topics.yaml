@@ -1,0 +1,42 @@
+# Source of truth for Kafka topics (issue #3). Applied idempotently by
+# `python -m scripts.create_topics`, which creates missing topics and
+# reconciles drifted configs on existing ones.
+#
+# Defaults match docs/architecture: 12 partitions (keyed by region_id, sized for
+# 50K ev/s peak / ~4-5K ev/s per partition), RF=3, min.insync.replicas=2 (a
+# produce with acks=all survives one broker loss), 7-day retention for replay,
+# Snappy as the broker-side compression type.
+defaults:
+  partitions: 12
+  replication_factor: 3
+  config:
+    min.insync.replicas: "2"
+    retention.ms: "604800000"        # 7 days
+    compression.type: snappy
+    cleanup.policy: delete
+    max.message.bytes: "1048576"
+
+topics:
+  - name: user-events
+    description: bookings, searches, cancels, views (ingestion API -> Flink / ClickHouse)
+  - name: supply-events
+    description: driver availability / status updates
+  - name: external-events
+    description: weather, traffic, local events, holidays
+  - name: demand-signals
+    description: windowed demand/supply aggregates emitted by Flink
+  - name: pricing-decisions
+    description: per-decision audit trail (-> ClickHouse; 2y retention lives there)
+  - name: system-events
+    description: config changes, overrides, model updates (kill-switch propagation < 5s)
+    config:
+      retention.ms: "2592000000"     # 30 days: low volume, long audit tail
+
+# Dead-letter topics: one per source topic. Same partition count so the original
+# key (region_id) keeps its ordering when replayed; longer retention (14d) so an
+# on-call engineer has time to fix a poison-pill bug and replay.
+dead_letter:
+  suffix: ".dlq"
+  config:
+    retention.ms: "1209600000"
+    min.insync.replicas: "2"

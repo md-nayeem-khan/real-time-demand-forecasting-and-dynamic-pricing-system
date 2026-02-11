@@ -1,0 +1,93 @@
+# Feature registry: ONE definition consumed by the Flink job (writer), the online store
+# client (reader), the quality monitor (staleness/drift/outlier checks), the Feast repo
+# (batch/offline) and the training pipeline. Rename a feature here and every consumer follows.
+#
+# Online layout: one Redis HASH per (region, product, group)
+#     features:{<region_id>}:<product_type>:<group>
+# The {region} hash tag pins all groups of a region to one cluster slot, so a pipelined
+# read of every group is a single-node round-trip -- and each group gets its OWN TTL.
+#
+# TTL / staleness are derived from how often a group is actually written, because a TTL
+# shorter than the emit interval makes features vanish between updates:
+#     ttl_seconds           >= emit_interval_seconds + watermark_seconds   (no gaps; enforced by tests)
+#     max_staleness_seconds  = emit_interval_seconds + watermark_seconds + grace   (alert threshold)
+# The real-time supply group meets the 30-60s TTL / 60s staleness target from the issue;
+# slower-cadence windows (5-min tumbling) cannot, by construction.
+
+region_defaults:
+  product_types: [standard_ride]
+
+groups:
+  supply_realtime:
+    description: Driver availability, 30s tumbling windows
+    source: flink
+    emit_interval_seconds: 30
+    watermark_seconds: 5
+    ttl_seconds: 60
+    max_staleness_seconds: 60
+    features:
+      available_drivers: { dtype: int,   min: 0, max: 100000 }
+      busy_drivers:      { dtype: int,   min: 0, max: 100000 }
+      utilization_ratio: { dtype: float, min: 0.0, max: 1.0 }
+
+  demand_1m:
+    description: 1-minute tumbling demand counters
+    source: flink
+    emit_interval_seconds: 60
+    watermark_seconds: 30
+    ttl_seconds: 150
+    max_staleness_seconds: 120
+    features:
+      booking_count_1min: { dtype: int, min: 0, max: 1000000 }
+      search_count_1min:  { dtype: int, min: 0, max: 5000000 }
+      cancel_count_1min:  { dtype: int, min: 0, max: 1000000 }
+
+  demand_5m:
+    description: 5-minute tumbling demand counters
+    source: flink
+    emit_interval_seconds: 300
+    watermark_seconds: 30
+    ttl_seconds: 480
+    max_staleness_seconds: 360
+    features:
+      search_volume_5min: { dtype: int, min: 0, max: 25000000 }
+      booking_count_5min: { dtype: int, min: 0, max: 5000000 }
+
+  demand_15m:
+    description: 15-minute sliding (1-minute slide) window
+    source: flink
+    emit_interval_seconds: 60
+    watermark_seconds: 30
+    ttl_seconds: 150
+    max_staleness_seconds: 120
+    features:
+      cancel_rate_15min:   { dtype: float, min: 0.0, max: 1.0 }
+      booking_count_15min: { dtype: int,   min: 0, max: 15000000 }
+
+  external:
+    description: Weather / traffic / local-event signals (event driven)
+    source: ingestion
+    emit_interval_seconds: 600
+    watermark_seconds: 0
+    ttl_seconds: 1800
+    max_staleness_seconds: 1800
+    features:
+      weather_temp:  { dtype: float, min: -60.0, max: 60.0 }
+      traffic_index: { dtype: float, min: 0.0, max: 1.0 }
+      event_score:   { dtype: float, min: 0.0, max: 1.0 }
+
+  historical:
+    description: Batch-derived history (Feast materialisation, hourly)
+    source: feast
+    emit_interval_seconds: 3600
+    watermark_seconds: 0
+    ttl_seconds: 7200
+    max_staleness_seconds: 5400
+    features:
+      rolling_avg_7d:     { dtype: float, min: 0.0, max: 10000000.0 }
+      demand_trend:       { dtype: float, min: 0.0, max: 20.0 }
+      seasonality_score:  { dtype: float, min: 0.0, max: 20.0 }
+      same_hour_last_week: { dtype: float, min: 0.0, max: 10000000.0 }
+
+# Computed on read (never stored): hour_of_day, day_of_week, ..., supply_demand_ratio,
+# time_since_last_booking -- see src/features/engineering.py

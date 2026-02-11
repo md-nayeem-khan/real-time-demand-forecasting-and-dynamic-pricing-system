@@ -1,0 +1,6 @@
+# Installed ONLY inside the Flink image (Python 3.11): PyFlink does not ship
+# wheels for every interpreter and needs a JDK, so it never runs on the host.
+apache-flink==1.20.1
+redis>=5.0
+fastavro>=1.9
+PyYAML>=6.0

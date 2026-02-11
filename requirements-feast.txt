@@ -1,0 +1,7 @@
+# Feast feature registry / materialisation (issue #6). Installed in the feature
+# store image (Python 3.11).
+feast[redis]>=0.40
+redis>=5.0
+pyarrow>=16.0
+s3fs>=2024.6
+PyYAML>=6.0

@@ -1,0 +1,16 @@
+{
+  "type": "record",
+  "name": "ExternalEvent",
+  "namespace": "com.pricing.events",
+  "doc": "Third-party signal: weather, traffic, local event, holiday.",
+  "fields": [
+    {"name": "event_id", "type": "string"},
+    {"name": "region_id", "type": "string"},
+    {"name": "kind", "type": "string"},
+    {"name": "event_time", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+    {"name": "ingested_at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+    {"name": "value", "type": "double", "doc": "weather: temp C; traffic: congestion index 0-1; local_event/holiday: impact score 0-1"},
+    {"name": "idempotency_key", "type": ["null", "string"], "default": null},
+    {"name": "metadata", "type": {"type": "map", "values": "string"}, "default": {}}
+  ]
+}

@@ -1,0 +1,12 @@
+# Local/dev configuration. Production overrides these via FEAST_* env / a templated copy:
+#   registry -> s3://feast/registry.db (MinIO/S3),  online_store -> the production Redis cluster.
+project: pricing
+provider: local
+registry: ../data/feast/registry.db
+online_store:
+  type: redis
+  redis_type: redis_cluster
+  connection_string: "localhost:7001,localhost:7002,localhost:7003"
+offline_store:
+  type: file
+entity_key_serialization_version: 3

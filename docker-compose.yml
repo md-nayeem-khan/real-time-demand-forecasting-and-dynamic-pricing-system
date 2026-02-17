@@ -1,0 +1,5 @@
+# Convenience entrypoint so `docker compose up` works from the repo root.
+# The real definition lives in deployments/docker/docker-compose.yml.
+include:
+  - path: deployments/docker/docker-compose.yml
+    project_directory: deployments/docker

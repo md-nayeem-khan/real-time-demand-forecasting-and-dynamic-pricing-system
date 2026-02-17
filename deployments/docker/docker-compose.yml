@@ -1,0 +1,720 @@
+# Local development stack (issue #1). Everything is behind a profile so you start only
+# what you need -- the full stack wants ~10 GB of Docker memory:
+#
+#   core           redis, postgres (primary+replica), pgbouncer, clickhouse, minio, backups
+#   streaming      3-node Redpanda (Kafka API + Schema Registry) + topic bootstrap
+#   features       6-node Redis Cluster (online feature store)
+#   apps           ingestion API, feature-quality monitor
+#   connect        Kafka Connect -> ClickHouse sink
+#   flink          Flink jobmanager/taskmanager + the feature job
+#   ml             MLflow tracking server / model registry
+#   observability  prometheus, alertmanager, grafana, otel-collector, jaeger, exporters
+#   logging        elasticsearch, logstash, kibana, filebeat
+#
+#   docker compose --profile core --profile streaming up -d      (see the Makefile)
+name: pricing-system
+
+x-logging: &default-logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+x-redpanda: &redpanda
+  image: docker.redpanda.com/redpandadata/redpanda:v24.3.7
+  profiles: [streaming]
+  mem_limit: 700m
+  logging: *default-logging
+  healthcheck:
+    test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+    interval: 15s
+    timeout: 10s
+    retries: 10
+    start_period: 20s
+
+x-app-env: &app-env
+  ENVIRONMENT: local
+  KAFKA_BOOTSTRAP_SERVERS: redpanda-0:9092,redpanda-1:9092,redpanda-2:9092
+  SCHEMA_REGISTRY_URL: http://redpanda-0:8081
+  REDIS_URL: redis://redis:6379/0
+  REDIS_CLUSTER_NODES: redis-node-1:7001,redis-node-2:7002,redis-node-3:7003
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-pricing}:${POSTGRES_PASSWORD:-pricing}@pgbouncer:6432/pricing
+  DATABASE_ADMIN_URL: postgresql+psycopg://${POSTGRES_USER:-pricing}:${POSTGRES_PASSWORD:-pricing}@postgres-primary:5432/pricing
+  CLICKHOUSE_HOST: clickhouse
+  CLICKHOUSE_USER: ${CLICKHOUSE_USER:-pricing}
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-pricing}
+  S3_ENDPOINT_URL: http://minio:9000
+  S3_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+  S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+  OTEL_ENABLED: "true"
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+  INGESTION_HASH_SALT: ${INGESTION_HASH_SALT:-dev-only-change-me}
+  INGESTION_HOT_REGIONS: ${INGESTION_HOT_REGIONS:-}
+
+services:
+  # ================================================================== core
+  redis:
+    image: redis:7.4-alpine
+    profiles: [core]
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--appendonly", "no"]
+    ports: ["6379:6379"]
+    mem_limit: 192m
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, timeout: 3s, retries: 10 }
+    logging: *default-logging
+
+  # Named volumes are created root-owned; the postgres user (uid 70) must be able to write the WAL
+  # archive or archive_command fails forever and PITR silently has nothing to replay.
+  postgres-volume-init:
+    image: postgres:17-alpine
+    profiles: [core]
+    user: root
+    entrypoint: ["sh", "-c", "chown -R postgres:postgres /wal_archive && chmod 700 /wal_archive"]
+    volumes:
+      - pg_wal_archive:/wal_archive
+    restart: "no"
+
+  postgres-primary:
+    image: postgres:17-alpine
+    profiles: [core]
+    depends_on:
+      postgres-volume-init: { condition: service_completed_successfully }
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pricing}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pricing}
+      POSTGRES_DB: ${POSTGRES_DB:-pricing}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator-dev}
+      PGBOUNCER_AUTH_PASSWORD: ${PGBOUNCER_AUTH_PASSWORD:-pgbouncer-dev}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - wal_keep_size=256MB
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=test ! -f /wal_archive/%f && cp %p /wal_archive/%f
+      - -c
+      - archive_timeout=60
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - max_connections=200
+    volumes:
+      - pg_primary:/var/lib/postgresql/data
+      - pg_wal_archive:/wal_archive
+      - ./postgres/primary-init.sh:/docker-entrypoint-initdb.d/01-primary-init.sh:ro
+    ports: ["5432:5432"]
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    logging: *default-logging
+
+  postgres-replica:
+    image: postgres:17-alpine
+    profiles: [core]
+    user: postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pricing}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator-dev}
+    entrypoint: ["/bin/sh", "/replica-entrypoint.sh"]
+    volumes:
+      - pg_replica:/var/lib/postgresql/data
+      - ./postgres/replica-entrypoint.sh:/replica-entrypoint.sh:ro
+    ports: ["5433:5432"]
+    mem_limit: 384m
+    depends_on:
+      postgres-primary: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pricing}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    logging: *default-logging
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    profiles: [core]
+    entrypoint: ["/bin/sh", "-c"]
+    # PgBouncer authenticates app users through auth_query (pgbouncer.get_auth), using the
+    # dedicated 'pgbouncer' login whose password is generated into the userlist at start.
+    command:
+      - |
+        printf '"pgbouncer" "%s"\n"%s" "%s"\n' "$$PGBOUNCER_AUTH_PASSWORD" "$$POSTGRES_USER" "$$POSTGRES_PASSWORD" > /tmp/userlist.txt
+        exec pgbouncer /etc/pgbouncer/pgbouncer.ini
+    environment:
+      PGBOUNCER_AUTH_PASSWORD: ${PGBOUNCER_AUTH_PASSWORD:-pgbouncer-dev}
+      POSTGRES_USER: ${POSTGRES_USER:-pricing}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pricing}
+    volumes:
+      - ./postgres/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+    ports: ["6432:6432"]
+    mem_limit: 64m
+    depends_on:
+      postgres-primary: { condition: service_healthy }
+    logging: *default-logging
+
+  # Base backups (postgres image: has pg_basebackup, tar, gzip) ...
+  postgres-basebackup:
+    image: postgres:17-alpine
+    profiles: [core]
+    entrypoint: ["/bin/sh", "/basebackup.sh"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pricing}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator-dev}
+      BASE_BACKUP_INTERVAL_SECONDS: "21600"
+    volumes:
+      - ./postgres/basebackup.sh:/basebackup.sh:ro
+      - pg_base_backups:/base
+    mem_limit: 128m
+    depends_on:
+      postgres-primary: { condition: service_healthy }
+    logging: *default-logging
+
+  # ... and shipping of base backups + WAL to S3 (aws-cli image: has the S3 client).
+  postgres-backup:
+    image: amazon/aws-cli:latest
+    profiles: [core]
+    entrypoint: ["/bin/sh", "/backup.sh"]
+    environment:
+      S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      BACKUP_BUCKET: backups
+      WAL_SYNC_SECONDS: "15"
+    volumes:
+      - ./postgres/backup.sh:/backup.sh:ro
+      - pg_wal_archive:/wal_archive:ro
+      - pg_base_backups:/base
+    mem_limit: 128m
+    depends_on:
+      postgres-primary: { condition: service_healthy }
+      minio-init: { condition: service_completed_successfully }
+    logging: *default-logging
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    profiles: [core]
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-pricing}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-pricing}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-pricing}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/config.d/local.xml:/etc/clickhouse-server/config.d/local.xml:ro
+    ports: ["8123:8123", "19000:9000"]
+    ulimits: { nofile: { soft: 262144, hard: 262144 } }
+    mem_limit: 1200m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping | grep -q Ok || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    logging: *default-logging
+
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
+    profiles: [core]
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_PROMETHEUS_AUTH_TYPE: public
+    volumes: ["minio_data:/data"]
+    ports: ["9000:9000", "9001:9001"]
+    mem_limit: 256m
+    healthcheck: { test: ["CMD", "mc", "ready", "local"], interval: 5s, timeout: 3s, retries: 20 }
+    logging: *default-logging
+
+  minio-init:
+    image: amazon/aws-cli:latest
+    profiles: [core]
+    entrypoint: ["/bin/sh", "/init.sh"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    volumes: ["./minio/init.sh:/init.sh:ro"]
+    depends_on:
+      minio: { condition: service_healthy }
+    restart: "no"
+
+  # ============================================================ streaming
+  redpanda-0:
+    <<: *redpanda
+    container_name: redpanda-0
+    command:
+      - redpanda
+      - start
+      - --node-id=0
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda-0:9092,external://localhost:19092
+      - --rpc-addr=redpanda-0:33145
+      - --advertise-rpc-addr=redpanda-0:33145
+      - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --seeds=redpanda-0:33145
+      - --smp=1
+      - --memory=450M
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --mode=dev-container
+    volumes: ["rp0:/var/lib/redpanda/data"]
+    ports: ["19092:19092", "18081:18081", "19644:9644"]
+
+  redpanda-1:
+    <<: *redpanda
+    container_name: redpanda-1
+    command:
+      - redpanda
+      - start
+      - --node-id=1
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:29092
+      - --advertise-kafka-addr=internal://redpanda-1:9092,external://localhost:29092
+      - --rpc-addr=redpanda-1:33145
+      - --advertise-rpc-addr=redpanda-1:33145
+      - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:28081
+      - --seeds=redpanda-0:33145
+      - --smp=1
+      - --memory=450M
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --mode=dev-container
+    volumes: ["rp1:/var/lib/redpanda/data"]
+    ports: ["29092:29092", "28081:28081"]
+    depends_on: [redpanda-0]
+
+  redpanda-2:
+    <<: *redpanda
+    container_name: redpanda-2
+    command:
+      - redpanda
+      - start
+      - --node-id=2
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:39092
+      - --advertise-kafka-addr=internal://redpanda-2:9092,external://localhost:39092
+      - --rpc-addr=redpanda-2:33145
+      - --advertise-rpc-addr=redpanda-2:33145
+      - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:38081
+      - --seeds=redpanda-0:33145
+      - --smp=1
+      - --memory=450M
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --mode=dev-container
+    volumes: ["rp2:/var/lib/redpanda/data"]
+    ports: ["39092:39092", "38081:38081"]
+    depends_on: [redpanda-0]
+
+  # One-shot: cluster tuning + topics from config/kafka/topics.yaml (single source of truth).
+  kafka-init:
+    build: { context: ../.., dockerfile: deployments/docker/Dockerfile.api }
+    image: pricing-system/api:local
+    profiles: [streaming]
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["python -m scripts.create_topics --wait 120"]
+    environment: *app-env
+    depends_on:
+      redpanda-0: { condition: service_healthy }
+      redpanda-1: { condition: service_healthy }
+      redpanda-2: { condition: service_healthy }
+    restart: "no"
+
+  # ============================================================== features
+  redis-node-1: &redis-node
+    image: redis:7.4-alpine
+    profiles: [features]
+    command: ["redis-server", "/etc/redis/redis.conf", "--port", "7001"]
+    volumes: ["./redis/redis-cluster.conf:/etc/redis/redis.conf:ro", "rn1:/data"]
+    ports: ["7001:7001"]
+    mem_limit: 384m
+    healthcheck: { test: ["CMD", "redis-cli", "-p", "7001", "ping"], interval: 5s, timeout: 3s, retries: 10 }
+    logging: *default-logging
+  redis-node-2:
+    <<: *redis-node
+    command: ["redis-server", "/etc/redis/redis.conf", "--port", "7002"]
+    volumes: ["./redis/redis-cluster.conf:/etc/redis/redis.conf:ro", "rn2:/data"]
+    ports: ["7002:7002"]
+    healthcheck: { test: ["CMD", "redis-cli", "-p", "7002", "ping"], interval: 5s, timeout: 3s, retries: 10 }
+  redis-node-3:
+    <<: *redis-node
+    command: ["redis-server", "/etc/redis/redis.conf", "--port", "7003"]
+    volumes: ["./redis/redis-cluster.conf:/etc/redis/redis.conf:ro", "rn3:/data"]
+    ports: ["7003:7003"]
+    healthcheck: { test: ["CMD", "redis-cli", "-p", "7003", "ping"], interval: 5s, timeout: 3s, retries: 10 }
+  redis-node-4:
+    <<: *redis-node
+    command: ["redis-server", "/etc/redis/redis.conf", "--port", "7004"]
+    volumes: ["./redis/redis-cluster.conf:/etc/redis/redis.conf:ro", "rn4:/data"]
+    ports: ["7004:7004"]
+    healthcheck: { test: ["CMD", "redis-cli", "-p", "7004", "ping"], interval: 5s, timeout: 3s, retries: 10 }
+  redis-node-5:
+    <<: *redis-node
+    command: ["redis-server", "/etc/redis/redis.conf", "--port", "7005"]
+    volumes: ["./redis/redis-cluster.conf:/etc/redis/redis.conf:ro", "rn5:/data"]
+    ports: ["7005:7005"]
+    healthcheck: { test: ["CMD", "redis-cli", "-p", "7005", "ping"], interval: 5s, timeout: 3s, retries: 10 }
+  redis-node-6:
+    <<: *redis-node
+    command: ["redis-server", "/etc/redis/redis.conf", "--port", "7006"]
+    volumes: ["./redis/redis-cluster.conf:/etc/redis/redis.conf:ro", "rn6:/data"]
+    ports: ["7006:7006"]
+    healthcheck: { test: ["CMD", "redis-cli", "-p", "7006", "ping"], interval: 5s, timeout: 3s, retries: 10 }
+
+  redis-cluster-init:
+    image: redis:7.4-alpine
+    profiles: [features]
+    entrypoint: ["/bin/sh", "/init-cluster.sh"]
+    volumes: ["./redis/init-cluster.sh:/init-cluster.sh:ro"]
+    depends_on:
+      redis-node-1: { condition: service_healthy }
+      redis-node-2: { condition: service_healthy }
+      redis-node-3: { condition: service_healthy }
+      redis-node-4: { condition: service_healthy }
+      redis-node-5: { condition: service_healthy }
+      redis-node-6: { condition: service_healthy }
+    restart: "no"
+
+  # ================================================================= apps
+  ingestion-api:
+    build: { context: ../.., dockerfile: deployments/docker/Dockerfile.api }
+    image: pricing-system/api:local
+    profiles: [apps]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: ingestion-api
+    ports: ["8001:8001"]
+    mem_limit: 256m
+    restart: unless-stopped
+    logging: *default-logging
+
+  feature-quality-monitor:
+    build: { context: ../.., dockerfile: deployments/docker/Dockerfile.api }
+    image: pricing-system/api:local
+    profiles: [apps]
+    command: ["python", "-m", "src.features.quality.service"]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: feature-quality-monitor
+      QUALITY_METRICS_PORT: "8002"
+      REDIS_CLUSTER_REMAP_LOCALHOST: "false"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8002/metrics', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+    volumes:
+      # PSI drift needs the training-time reference written by `python -m src.ml.pipeline`.
+      # Absent => the monitor logs `drift_detection_disabled` and still checks staleness/nulls/outliers.
+      - ../../artifacts/training:/app/artifacts/training:ro
+    ports: ["8002:8002"]
+    mem_limit: 256m
+    restart: unless-stopped
+    logging: *default-logging
+
+  # =============================================================== connect
+  kafka-connect:
+    build: { context: ., dockerfile: Dockerfile.connect }
+    profiles: [connect]
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: redpanda-0:9092,redpanda-1:9092,redpanda-2:9092
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect
+      CONNECT_REST_PORT: "8083"
+      CONNECT_GROUP_ID: pricing-connect
+      CONNECT_CONFIG_STORAGE_TOPIC: _connect-configs
+      CONNECT_OFFSET_STORAGE_TOPIC: _connect-offsets
+      CONNECT_STATUS_STORAGE_TOPIC: _connect-status
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: "3"
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: "3"
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: "3"
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.storage.StringConverter
+      CONNECT_VALUE_CONVERTER: io.confluent.connect.avro.AvroConverter
+      CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: http://redpanda-0:8081
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+      # Connector configs reference ${env:CLICKHOUSE_*}: credentials stay out of the JSON in git
+      # and out of the config topic / REST responses (Connect stores the *unresolved* reference).
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-pricing}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-pricing}
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx640m"
+    volumes:
+      - ./connect:/connectors:ro
+    ports: ["8083:8083"]
+    mem_limit: 1100m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/connectors || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    logging: *default-logging
+
+  # =============================================================== flink
+  flink-jobmanager: &flink
+    build: { context: ../.., dockerfile: deployments/docker/Dockerfile.flink }
+    image: pricing-system/flink:local
+    profiles: [flink]
+    command: jobmanager
+    environment: &flink-env
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.memory.process.size: 768m
+        taskmanager.memory.process.size: 1280m   # must fit mem_limit (default 1728m would be OOM-killed)
+        taskmanager.numberOfTaskSlots: 2
+        state.backend.type: rocksdb
+        state.checkpoints.dir: s3://flink/checkpoints
+        state.savepoints.dir: s3://flink/savepoints
+        execution.checkpointing.interval: 30s
+        execution.checkpointing.mode: EXACTLY_ONCE
+        execution.checkpointing.min-pause: 10s
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+        restart-strategy.type: exponential-delay
+        s3.endpoint: http://minio:9000
+        s3.path.style.access: true
+        s3.access-key: ${MINIO_ROOT_USER:-minioadmin}
+        s3.secret-key: ${MINIO_ROOT_PASSWORD:-minioadmin}
+        metrics.reporters: prom
+        metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+        metrics.reporter.prom.port: 9249
+      KAFKA_BOOTSTRAP_SERVERS: redpanda-0:9092,redpanda-1:9092,redpanda-2:9092
+      SCHEMA_REGISTRY_URL: http://redpanda-0:8081
+      REDIS_CLUSTER_NODES: redis-node-1:7001,redis-node-2:7002,redis-node-3:7003
+    ports: ["8081:8081"]
+    mem_limit: 1100m
+    logging: *default-logging
+
+  flink-taskmanager:
+    <<: *flink
+    command: taskmanager
+    environment:
+      <<: *flink-env
+    ports: []
+    mem_limit: 1500m
+    depends_on: [flink-jobmanager]
+
+  flink-job:
+    <<: *flink
+    command: ["/opt/flink/bin/flink", "run", "-d", "-m", "flink-jobmanager:8081", "-py", "/opt/pricing/src/streaming/flink/feature_job.py"]
+    ports: []
+    mem_limit: 512m
+    restart: "no"
+    depends_on: [flink-jobmanager, flink-taskmanager]
+
+  # ==================================================================== ml
+  mlflow:
+    build: { context: ., dockerfile: Dockerfile.mlflow }
+    profiles: [ml]
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --port=5000
+      - --backend-store-uri=postgresql://${POSTGRES_USER:-pricing}:${POSTGRES_PASSWORD:-pricing}@postgres-primary:5432/mlflow
+      - --artifacts-destination=s3://mlflow
+      - --serve-artifacts
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports: ["5000:5000"]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:5000/health',timeout=2)\""]
+      interval: 10s
+      timeout: 4s
+      retries: 20
+      start_period: 20s
+    logging: *default-logging
+
+  # ========================================================= observability
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    profiles: [observability]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    volumes:
+      - ../observability/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    ports: ["9090:9090"]
+    mem_limit: 512m
+    logging: *default-logging
+
+  alertmanager:
+    image: prom/alertmanager:v0.34.2
+    profiles: [observability]
+    # The routing key is read from a file; the entrypoint materialises it from the env var
+    # so the secret never lives in the config in git. Unset => alerts go to a no-op webhook.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        printf '%s' "$$PAGERDUTY_ROUTING_KEY" > /tmp/pagerduty_key
+        if [ -n "$$PAGERDUTY_ROUTING_KEY" ]; then CFG=/etc/alertmanager/alertmanager.yml; else CFG=/etc/alertmanager/alertmanager.local.yml; fi
+        exec /bin/alertmanager --config.file=$$CFG --storage.path=/alertmanager
+    environment:
+      PAGERDUTY_ROUTING_KEY: ${PAGERDUTY_ROUTING_KEY:-}
+    volumes: ["../observability/alertmanager:/etc/alertmanager:ro"]
+    ports: ["9093:9093"]
+    mem_limit: 128m
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:12.4.10
+    profiles: [observability]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_INSTALL_PLUGINS: grafana-clickhouse-datasource
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-pricing}
+    volumes:
+      - ../observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports: ["3000:3000"]
+    mem_limit: 384m
+    logging: *default-logging
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.1
+    profiles: [observability]
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes: ["../observability/otel-collector.yaml:/etc/otel/config.yaml:ro"]
+    ports: ["4317:4317", "4318:4318"]
+    mem_limit: 256m
+    logging: *default-logging
+
+  jaeger:
+    image: jaegertracing/jaeger:2.4.0
+    profiles: [observability]
+    ports: ["16686:16686"]
+    mem_limit: 384m
+    logging: *default-logging
+
+  # Consumer lag through the Kafka API (Redpanda < 25.1 exposes no consumer-group metrics).
+  kafka-lag-exporter:
+    image: pricing-system/api:local
+    profiles: [observability]
+    command: ["python", "-m", "src.streaming.lag_exporter"]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: kafka-lag-exporter
+      LAG_METRICS_PORT: "8003"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8003/metrics', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+    ports: ["8003:8003"]
+    mem_limit: 128m
+    restart: unless-stopped
+    logging: *default-logging
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    profiles: [observability]
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    mem_limit: 64m
+
+  redis-cluster-exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    profiles: [observability, features]
+    environment:
+      REDIS_ADDR: redis://redis-node-1:7001
+      REDIS_EXPORTER_IS_CLUSTER: "true"
+    mem_limit: 64m
+
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.16.0
+    profiles: [observability]
+    environment:
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER:-pricing}:${POSTGRES_PASSWORD:-pricing}@postgres-primary:5432/pricing?sslmode=disable
+    mem_limit: 64m
+
+  # =============================================================== logging
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    profiles: [logging]
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+    volumes: ["es_data:/usr/share/elasticsearch/data"]
+    ports: ["9200:9200"]
+    mem_limit: 1100m
+    ulimits: { memlock: { soft: -1, hard: -1 } }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    logging: *default-logging
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.15.3
+    profiles: [logging]
+    environment:
+      LS_JAVA_OPTS: -Xms256m -Xmx256m
+      XPACK_MONITORING_ENABLED: "false"
+    volumes:
+      - ../observability/logstash/pipeline:/usr/share/logstash/pipeline:ro
+      - ../observability/logstash/templates:/usr/share/logstash/templates:ro
+    mem_limit: 700m
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    logging: *default-logging
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.3
+    profiles: [logging]
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+    ports: ["5601:5601"]
+    mem_limit: 768m
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    logging: *default-logging
+
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:8.15.3
+    profiles: [logging]
+    user: root
+    command: ["filebeat", "-e", "--strict.perms=false"]
+    volumes:
+      - ../observability/filebeat/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    mem_limit: 192m
+    depends_on: [logstash]
+    logging: *default-logging
+
+volumes:
+  pg_primary: {}
+  pg_replica: {}
+  pg_wal_archive: {}
+  pg_base_backups: {}
+  clickhouse_data: {}
+  minio_data: {}
+  rp0: {}
+  rp1: {}
+  rp2: {}
+  rn1: {}
+  rn2: {}
+  rn3: {}
+  rn4: {}
+  rn5: {}
+  rn6: {}
+  prometheus_data: {}
+  grafana_data: {}
+  es_data: {}

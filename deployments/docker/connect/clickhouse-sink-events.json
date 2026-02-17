@@ -1,0 +1,36 @@
+{
+  "name": "clickhouse-sink-events",
+  "config": {
+    "connector.class": "com.clickhouse.kafka.connect.ClickHouseSinkConnector",
+    "tasks.max": "3",
+    "topics": "user-events,supply-events,external-events",
+    "topic2TableMap": "user-events=events_raw,supply-events=supply_events_raw,external-events=external_events_raw",
+
+    "hostname": "clickhouse",
+    "port": "8123",
+    "database": "pricing",
+    "username": "${env:CLICKHOUSE_USER}",
+    "password": "${env:CLICKHOUSE_PASSWORD}",
+    "ssl": "false",
+
+    "exactlyOnce": "false",
+    "ignorePartitionsWhenBatching": "false",
+
+    "value.converter": "io.confluent.connect.avro.AvroConverter",
+    "value.converter.schema.registry.url": "http://redpanda-0:8081",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+
+    "consumer.override.max.poll.records": "5000",
+    "consumer.override.fetch.min.bytes": "524288",
+    "consumer.override.fetch.max.wait.ms": "1000",
+
+    "errors.tolerance": "all",
+    "errors.log.enable": "true",
+    "errors.log.include.messages": "false",
+    "errors.deadletterqueue.topic.name": "connect-clickhouse.dlq",
+    "errors.deadletterqueue.topic.replication.factor": "3",
+    "errors.deadletterqueue.context.headers.enable": "true",
+    "errors.retry.timeout": "60000",
+    "errors.retry.delay.max.ms": "10000"
+  }
+}

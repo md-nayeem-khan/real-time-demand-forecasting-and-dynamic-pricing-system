@@ -1,0 +1,51 @@
+# Flink 1.20 + PyFlink + connectors for the real-time feature job (issue #5).
+#
+# Built WITHOUT apt/apk on purpose: the official `flink` image is Ubuntu-based and adding Python
+# to it needs `apt-get install python3`, which fails behind networks that cannot reach the OS
+# package mirrors (it did on the machine this was developed on). Instead we start from a Python
+# base and copy in the two things Flink needs, both self-contained trees:
+#   * a JRE from eclipse-temurin   * the Flink distribution from the official image
+# Everything else comes from PyPI / Maven Central.
+
+# ---- stage 1: Flink distribution + connector jars + plugins -------------------------------
+FROM flink:1.20.1-scala_2.12-java11 AS flink-dist
+ARG KAFKA_CONNECTOR=3.3.0-1.20
+ARG FLINK_VERSION=1.20.1
+# Everything below comes from Maven Central rather than /opt/flink/opt: where the official image keeps the
+# optional jars differs between releases (the Prometheus reporter is not in opt/ in 1.20), and a
+# fixed coordinate cannot drift.
+RUN set -eu; M=https://repo1.maven.org/maven2/org/apache/flink; \
+    cd /opt/flink/lib \
+ && wget -q $M/flink-sql-connector-kafka/${KAFKA_CONNECTOR}/flink-sql-connector-kafka-${KAFKA_CONNECTOR}.jar \
+ && wget -q $M/flink-sql-avro-confluent-registry/${FLINK_VERSION}/flink-sql-avro-confluent-registry-${FLINK_VERSION}.jar \
+ && mkdir -p /opt/flink/plugins/s3-fs-hadoop /opt/flink/plugins/metrics-prometheus \
+ && wget -q -P /opt/flink/plugins/s3-fs-hadoop $M/flink-s3-fs-hadoop/${FLINK_VERSION}/flink-s3-fs-hadoop-${FLINK_VERSION}.jar \
+ && wget -q -P /opt/flink/plugins/metrics-prometheus $M/flink-metrics-prometheus/${FLINK_VERSION}/flink-metrics-prometheus-${FLINK_VERSION}.jar
+
+# ---- stage 2: JRE ---------------------------------------------------------------------------
+FROM eclipse-temurin:11-jre AS jre
+
+# ---- final ------------------------------------------------------------------------------------
+FROM python:3.11-slim
+ENV JAVA_HOME=/opt/java/openjdk FLINK_HOME=/opt/flink \
+    PYTHONUNBUFFERED=1 PYTHONPATH=/opt/pricing DISABLE_JEMALLOC=true
+ENV PATH=$JAVA_HOME/bin:$FLINK_HOME/bin:$PATH
+
+COPY --from=jre /opt/java/openjdk /opt/java/openjdk
+COPY --from=flink-dist /opt/flink /opt/flink
+COPY --from=flink-dist /docker-entrypoint.sh /docker-entrypoint.sh
+
+COPY requirements-flink.txt /tmp/requirements-flink.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-flink.txt \
+ && useradd --system --uid 9999 --home-dir /opt/flink flink \
+ && chown -R flink:flink /opt/flink
+
+COPY src /opt/pricing/src
+COPY config /opt/pricing/config
+COPY schemas /opt/pricing/schemas
+
+USER flink
+WORKDIR /opt/flink
+EXPOSE 6123 8081 9249
+ENTRYPOINT ["/docker-entrypoint.sh"]
+CMD ["help"]

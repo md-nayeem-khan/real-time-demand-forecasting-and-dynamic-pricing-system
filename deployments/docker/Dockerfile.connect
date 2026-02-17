@@ -1,0 +1,6 @@
+# Kafka Connect worker + the ClickHouse sink connector (issue #4).
+FROM confluentinc/cp-kafka-connect:7.7.1
+USER root
+RUN confluent-hub install --no-prompt --component-dir /usr/share/confluent-hub-components \
+    clickhouse/clickhouse-kafka-connect:v1.2.4
+USER appuser

@@ -1,0 +1,26 @@
+{
+  "index_patterns": ["pricing-logs-*"],
+  "priority": 200,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0,
+      "index.mapping.total_fields.limit": 500
+    },
+    "mappings": {
+      "dynamic": true,
+      "dynamic_templates": [
+        { "app_strings": { "path_match": "app.*", "match_mapping_type": "string",
+            "mapping": { "type": "keyword", "ignore_above": 1024 } } }
+      ],
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "message": { "type": "text" },
+        "log":     { "properties": { "level": { "type": "keyword" }, "logger": { "type": "keyword" } } },
+        "service": { "properties": { "name": { "type": "keyword" }, "environment": { "type": "keyword" } } },
+        "trace":   { "properties": { "id": { "type": "keyword" } } },
+        "span":    { "properties": { "id": { "type": "keyword" } } }
+      }
+    }
+  }
+}

@@ -1,0 +1,90 @@
+groups:
+  - name: infrastructure
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 2m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "{{ $labels.job }}/{{ $labels.instance }} is not being scraped"
+      - alert: KafkaConsumerLagHigh
+        expr: max by (group) (kafka_consumer_group_lag) > 50000
+        for: 5m
+        labels: { severity: critical, team: streaming }
+        annotations:
+          summary: "Consumer group {{ $labels.group }} is {{ $value }} messages behind (feature freshness at risk)"
+          runbook: docs/runbooks/kafka-lag.md
+      - alert: KafkaLagExporterDown
+        expr: time() - kafka_lag_exporter_last_run_timestamp_seconds > 120
+        for: 1m
+        labels: { severity: warning, team: streaming }
+        annotations:
+          summary: "The consumer-lag exporter has not completed a cycle for 2 minutes: lag alerts are blind"
+          runbook: docs/runbooks/kafka-lag.md
+      - alert: KafkaUnderReplicatedPartitions
+        expr: sum(redpanda_kafka_under_replicated_replicas) > 0
+        for: 5m
+        labels: { severity: critical, team: streaming }
+        annotations:
+          summary: "{{ $value }} under-replicated partitions: with min.insync.replicas=2 one more broker loss blocks producers"
+      - alert: KafkaProducerDeadLetters
+        expr: sum by (topic) (increase(kafka_producer_messages_total{outcome="dlq"}[5m])) > 0
+        for: 1m
+        labels: { severity: warning, team: streaming }
+        annotations:
+          summary: "{{ $value }} messages dead-lettered on {{ $labels.topic }} in 5m (poison messages or broker trouble)"
+          runbook: docs/runbooks/dead-letter-queue.md
+      - alert: KafkaProducerFailures
+        expr: sum by (topic) (rate(kafka_producer_messages_total{outcome="failed"}[5m])) > 0
+        for: 2m
+        labels: { severity: critical, team: streaming }
+        annotations:
+          summary: "Messages are being LOST on {{ $labels.topic }}: DLQ write also failed"
+      - alert: KafkaProducerQueueBacklog
+        expr: kafka_producer_queue_messages > 50000
+        for: 5m
+        labels: { severity: warning, team: streaming }
+        annotations:
+          summary: "Producer queue at {{ $value }} messages: brokers are slower than the ingest rate"
+      - alert: IngestionRateLimiting
+        expr: sum(rate(ingestion_events_total{outcome="rate_limited"}[5m])) / clamp_min(sum(rate(ingestion_events_total[5m])), 1e-9) > 0.05
+        for: 10m
+        labels: { severity: warning, team: platform }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of events are being rate limited"
+      - alert: DependencyDegraded
+        expr: sum by (service, dependency) (increase(dependency_degraded_total[5m])) > 0
+        for: 5m
+        labels: { severity: warning, team: platform }
+        annotations:
+          summary: "{{ $labels.service }} is running without {{ $labels.dependency }} (fail-open)"
+      - alert: RedisMemoryHigh
+        expr: redis_memory_used_bytes / redis_memory_max_bytes > 0.9 and redis_memory_max_bytes > 0
+        for: 10m
+        labels: { severity: warning, team: data }
+        annotations:
+          summary: "Redis {{ $labels.instance }} at {{ $value | humanizePercentage }} of maxmemory (evictions imminent)"
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 1m
+        labels: { severity: critical, team: data }
+        annotations:
+          summary: "PostgreSQL primary is unreachable"
+      - alert: PostgresConnectionsHigh
+        expr: sum(pg_stat_activity_count) / max(pg_settings_max_connections) > 0.8
+        for: 5m
+        labels: { severity: warning, team: data }
+        annotations:
+          summary: "PostgreSQL at {{ $value | humanizePercentage }} of max_connections (check PgBouncer pool sizing)"
+      - alert: FlinkJobNotRunning
+        expr: absent(flink_jobmanager_job_uptime) or max(flink_jobmanager_job_uptime) == 0
+        for: 3m
+        labels: { severity: critical, team: streaming }
+        annotations:
+          summary: "No Flink job is running: real-time features will go stale"
+      - alert: FlinkCheckpointsFailing
+        expr: increase(flink_jobmanager_job_numberOfFailedCheckpoints[15m]) > 3
+        for: 1m
+        labels: { severity: critical, team: streaming }
+        annotations:
+          summary: "Flink checkpoints failing: exactly-once recovery point is getting stale"

@@ -1,0 +1,26 @@
+groups:
+  - name: recording
+    interval: 15s
+    rules:
+      - record: service:http_requests:rate5m
+        expr: sum by (service) (rate(http_requests_total[5m]))
+      - record: service:http_errors:ratio_rate5m
+        expr: |
+          sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum by (service) (rate(http_requests_total[5m])), 1e-9)
+      - record: service:http_errors:ratio_rate30m
+        expr: |
+          sum by (service) (rate(http_requests_total{status=~"5.."}[30m]))
+            / clamp_min(sum by (service) (rate(http_requests_total[30m])), 1e-9)
+      - record: service:http_errors:ratio_rate1h
+        expr: |
+          sum by (service) (rate(http_requests_total{status=~"5.."}[1h]))
+            / clamp_min(sum by (service) (rate(http_requests_total[1h])), 1e-9)
+      - record: service:http_errors:ratio_rate6h
+        expr: |
+          sum by (service) (rate(http_requests_total{status=~"5.."}[6h]))
+            / clamp_min(sum by (service) (rate(http_requests_total[6h])), 1e-9)
+      - record: service:http_request_duration_seconds:p99_5m
+        expr: histogram_quantile(0.99, sum by (service, le) (rate(http_request_duration_seconds_bucket[5m])))
+      - record: service:http_request_duration_seconds:p95_5m
+        expr: histogram_quantile(0.95, sum by (service, le) (rate(http_request_duration_seconds_bucket[5m])))

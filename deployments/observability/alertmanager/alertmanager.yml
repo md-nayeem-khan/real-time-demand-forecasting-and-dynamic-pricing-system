@@ -1,0 +1,38 @@
+# Production routing. PagerDuty Events API v2 integration keys are read from a FILE so the secret
+# never lives in git (k8s: mounted Secret; compose: materialised from $PAGERDUTY_ROUTING_KEY).
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: pagerduty-warning
+  group_by: [alertname, service, region_id]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: pagerduty-critical
+      group_wait: 10s
+      repeat_interval: 1h
+
+receivers:
+  - name: pagerduty-critical
+    pagerduty_configs:
+      - routing_key_file: /tmp/pagerduty_key
+        severity: critical
+        description: "{{ .CommonAnnotations.summary }}"
+        details:
+          alertname: "{{ .GroupLabels.alertname }}"
+          service: "{{ .GroupLabels.service }}"
+          runbook: "{{ .CommonAnnotations.runbook }}"
+  - name: pagerduty-warning
+    pagerduty_configs:
+      - routing_key_file: /tmp/pagerduty_key
+        severity: warning
+        description: "{{ .CommonAnnotations.summary }}"
+
+# A critical alert makes the matching warning redundant noise.
+inhibit_rules:
+  - source_matchers: [severity="critical"]
+    target_matchers: [severity="warning"]
+    equal: [alertname, service]

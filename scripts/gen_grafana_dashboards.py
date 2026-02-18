@@ -1,0 +1,715 @@
+"""Generate the Grafana dashboards under deployments/observability/grafana/dashboards.
+
+Dashboards are *generated* so the JSON stays consistent (shared layout, units, thresholds)
+and reviewable as ~40 lines of Python per dashboard rather than thousands of lines of JSON.
+The generated files are committed: Grafana provisions them from disk, no build step at runtime.
+
+    python scripts/gen_grafana_dashboards.py          # (re)write the JSON files
+    python scripts/gen_grafana_dashboards.py --check  # exit 1 if the committed JSON is stale (CI)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+OUT = Path(__file__).resolve().parents[1] / "deployments/observability/grafana/dashboards"
+PROM = {"type": "prometheus", "uid": "prometheus"}
+CH = {"type": "grafana-clickhouse-datasource", "uid": "clickhouse"}
+
+GREEN, YELLOW, RED = "green", "yellow", "red"
+
+
+class Dash:
+    def __init__(self, uid: str, title: str, tags: list[str], refresh: str = "15s") -> None:
+        self.uid, self.title, self.tags, self.refresh = uid, title, tags, refresh
+        self.panels: list[dict] = []
+        self._id = 0
+        self._x = 0
+        self._y = 0
+        self._row_h = 0
+        self.templating: list[dict] = []
+
+    # ---- layout ---------------------------------------------------------------------
+    def _place(self, w: int, h: int) -> dict:
+        if self._x + w > 24:
+            self._x, self._y, self._row_h = 0, self._y + self._row_h, 0
+        pos = {"x": self._x, "y": self._y, "w": w, "h": h}
+        self._x += w
+        self._row_h = max(self._row_h, h)
+        return pos
+
+    def row(self, title: str) -> None:
+        self._x, self._y, self._row_h = 0, self._y + self._row_h, 0
+        self._id += 1
+        self.panels.append(
+            {
+                "id": self._id,
+                "type": "row",
+                "title": title,
+                "collapsed": False,
+                "gridPos": {"x": 0, "y": self._y, "w": 24, "h": 1},
+                "panels": [],
+            }
+        )
+        self._y += 1
+
+    def _panel(
+        self,
+        kind: str,
+        title: str,
+        targets: list[dict],
+        w: int,
+        h: int,
+        unit: str,
+        thresholds: list[tuple[float | None, str]] | None,
+        description: str = "",
+        ds: dict = PROM,
+        extra_defaults: dict | None = None,
+        options: dict | None = None,
+    ) -> None:
+        self._id += 1
+        steps = [{"color": c, "value": v} for v, c in (thresholds or [(None, GREEN)])]
+        defaults = {"unit": unit, "thresholds": {"mode": "absolute", "steps": steps}}
+        defaults.update(extra_defaults or {})
+        self.panels.append(
+            {
+                "id": self._id,
+                "type": kind,
+                "title": title,
+                "description": description,
+                "datasource": ds,
+                "gridPos": self._place(w, h),
+                "fieldConfig": {"defaults": defaults, "overrides": []},
+                "options": options or {},
+                "targets": [
+                    {"datasource": ds, "refId": chr(65 + i), **t} for i, t in enumerate(targets)
+                ],
+            }
+        )
+
+    def timeseries(
+        self, title, exprs, unit="short", w=12, h=8, threshold=None, desc="", stack=False
+    ):
+        """exprs: [(promql, legend)]. `threshold` draws a dashed SLO line."""
+        defaults = {
+            "custom": {
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "stacking": {"mode": "normal" if stack else "none"},
+                "thresholdsStyle": {"mode": "dashed" if threshold is not None else "off"},
+            }
+        }
+        th = [(None, GREEN)] + ([(threshold, RED)] if threshold is not None else [])
+        self._panel(
+            "timeseries",
+            title,
+            [{"expr": e, "legendFormat": legend} for e, legend in exprs],
+            w,
+            h,
+            unit,
+            th,
+            desc,
+            extra_defaults=defaults,
+            options={
+                "legend": {
+                    "displayMode": "table",
+                    "placement": "bottom",
+                    "calcs": ["lastNotNull", "max"],
+                },
+                "tooltip": {"mode": "multi", "sort": "desc"},
+            },
+        )
+
+    def stat(self, title, expr, unit="short", w=6, h=4, thresholds=None, desc=""):
+        self._panel(
+            "stat",
+            title,
+            [{"expr": expr}],
+            w,
+            h,
+            unit,
+            thresholds,
+            desc,
+            options={
+                "reduceOptions": {"calcs": ["lastNotNull"]},
+                "colorMode": "background",
+                "graphMode": "area",
+            },
+        )
+
+    def table_sql(self, title, sql, w=12, h=8, unit="short"):
+        self._panel(
+            "table",
+            title,
+            [{"rawSql": sql, "format": 1, "queryType": "sql"}],
+            w,
+            h,
+            unit,
+            None,
+            ds=CH,
+        )
+
+    def timeseries_sql(self, title, sql, w=12, h=8, unit="short"):
+        self._panel(
+            "timeseries",
+            title,
+            [{"rawSql": sql, "format": 0, "queryType": "timeseries"}],
+            w,
+            h,
+            unit,
+            None,
+            ds=CH,
+            extra_defaults={"custom": {"lineWidth": 1, "fillOpacity": 10}},
+        )
+
+    def variable(self, name: str, query: str, label: str | None = None) -> None:
+        self.templating.append(
+            {
+                "name": name,
+                "label": label or name,
+                "type": "query",
+                "datasource": PROM,
+                "query": {"query": query, "refId": f"var_{name}"},
+                "refresh": 2,
+                "includeAll": True,
+                "multi": True,
+                "allValue": ".*",
+                "current": {"text": "All", "value": "$__all"},
+                "sort": 1,
+            }
+        )
+
+    def build(self) -> dict:
+        return {
+            "uid": self.uid,
+            "title": self.title,
+            "tags": ["pricing-system", *self.tags],
+            "timezone": "utc",
+            "schemaVersion": 39,
+            "version": 1,
+            "editable": False,
+            "refresh": self.refresh,
+            "time": {"from": "now-1h", "to": "now"},
+            "graphTooltip": 1,
+            "panels": self.panels,
+            "templating": {"list": self.templating},
+            "annotations": {"list": []},
+        }
+
+
+# --------------------------------------------------------------------------------------
+def api_overview() -> Dash:
+    d = Dash("api-overview", "API: latency, errors, throughput", ["api", "slo"])
+    d.variable("service", "label_values(http_requests_total, service)")
+    S = 'service=~"$service"'
+    d.row("Service level objectives")
+    d.stat(
+        "P99 latency (SLO < 50ms)",
+        f"max(service:http_request_duration_seconds:p99_5m{{{S}}})",
+        "s",
+        thresholds=[(None, GREEN), (0.03, YELLOW), (0.05, RED)],
+    )
+    d.stat(
+        "5xx ratio (SLO < 0.1%)",
+        f"max(service:http_errors:ratio_rate5m{{{S}}})",
+        "percentunit",
+        thresholds=[(None, GREEN), (0.001, YELLOW), (0.01, RED)],
+    )
+    d.stat("Requests / s", f"sum(service:http_requests:rate5m{{{S}}})", "reqps")
+    d.stat("In flight", f"sum(http_requests_in_flight{{{S}}})", "short")
+    d.row("Latency")
+    d.timeseries(
+        "Latency percentiles",
+        [
+            (f"service:http_request_duration_seconds:p99_5m{{{S}}}", "p99 {{service}}"),
+            (f"service:http_request_duration_seconds:p95_5m{{{S}}}", "p95 {{service}}"),
+            (
+                f"histogram_quantile(0.5, sum by (service, le) (rate(http_request_duration_seconds_bucket{{{S}}}[5m])))",
+                "p50 {{service}}",
+            ),
+        ],
+        "s",
+        threshold=0.05,
+        desc="Dashed line = 50ms P99 SLO",
+    )
+    d.timeseries(
+        "P99 by route",
+        [
+            (
+                f"histogram_quantile(0.99, sum by (route, le) (rate(http_request_duration_seconds_bucket{{{S}}}[5m])))",
+                "{{route}}",
+            )
+        ],
+        "s",
+        threshold=0.05,
+    )
+    d.row("Traffic and errors")
+    d.timeseries(
+        "Requests by status",
+        [(f"sum by (status) (rate(http_requests_total{{{S}}}[1m]))", "{{status}}")],
+        "reqps",
+        stack=True,
+    )
+    d.timeseries(
+        "5xx ratio and error-budget burn",
+        [
+            (f"service:http_errors:ratio_rate5m{{{S}}}", "5m {{service}}"),
+            (f"service:http_errors:ratio_rate1h{{{S}}}", "1h {{service}}"),
+            (f"service:http_errors:ratio_rate6h{{{S}}}", "6h {{service}}"),
+        ],
+        "percentunit",
+        threshold=0.001,
+        desc="Dashed line = 0.1% (the 99.9% availability budget)",
+    )
+    d.row("Ingestion")
+    d.timeseries(
+        "Events by outcome",
+        [("sum by (outcome) (rate(ingestion_events_total[1m]))", "{{outcome}}")],
+        "ops",
+        stack=True,
+        desc="accepted / duplicate (idempotency hit) / invalid / rate_limited / failed",
+    )
+    d.timeseries(
+        "Events by type",
+        [
+            (
+                'sum by (event_type) (rate(ingestion_events_total{outcome="accepted"}[1m]))',
+                "{{event_type}}",
+            )
+        ],
+        "ops",
+        stack=True,
+    )
+    d.timeseries(
+        "Degraded-mode dependencies",
+        [
+            (
+                "sum by (service, dependency) (increase(dependency_degraded_total[5m]))",
+                "{{service}} w/o {{dependency}}",
+            )
+        ],
+        "short",
+        desc="Non-zero = the service is failing open (e.g. Redis down, idempotency off)",
+    )
+    return d
+
+
+def kafka() -> Dash:
+    d = Dash("kafka", "Kafka / Redpanda: lag, throughput, producers", ["kafka", "streaming"])
+    d.row("Cluster health")
+    d.stat(
+        "Brokers up",
+        'count(up{job="redpanda"} == 1)',
+        "short",
+        thresholds=[(None, RED), (2, YELLOW), (3, GREEN)],
+    )
+    d.stat(
+        "Under-replicated partitions",
+        "sum(redpanda_kafka_under_replicated_replicas)",
+        "short",
+        thresholds=[(None, GREEN), (1, RED)],
+    )
+    d.stat(
+        "Max consumer lag",
+        "max(kafka_consumer_group_lag)",
+        "short",
+        thresholds=[(None, GREEN), (10000, YELLOW), (50000, RED)],
+    )
+    d.stat(
+        "Dead-lettered (1h)",
+        'sum(increase(kafka_producer_messages_total{outcome="dlq"}[1h]))',
+        "short",
+        thresholds=[(None, GREEN), (1, YELLOW)],
+    )
+    d.row("Consumer lag")
+    d.timeseries(
+        "Max lag by consumer group",
+        [("max by (group) (kafka_consumer_group_lag)", "{{group}}")],
+        "short",
+        threshold=50000,
+        desc="Lag = how far behind real time the feature pipeline is running",
+    )
+    d.timeseries(
+        "Lag by topic",
+        [("sum by (topic) (kafka_consumer_group_lag)", "{{topic}}")],
+        "short",
+    )
+    d.row("Broker throughput")
+    d.timeseries(
+        "Produce rate by topic",
+        [
+            (
+                'sum by (redpanda_topic) (rate(redpanda_kafka_request_bytes_total{redpanda_request="produce"}[1m]))',
+                "{{redpanda_topic}}",
+            )
+        ],
+        "Bps",
+        stack=True,
+    )
+    d.timeseries(
+        "Consume rate by topic",
+        [
+            (
+                'sum by (redpanda_topic) (rate(redpanda_kafka_request_bytes_total{redpanda_request="consume"}[1m]))',
+                "{{redpanda_topic}}",
+            )
+        ],
+        "Bps",
+        stack=True,
+    )
+    d.row("Producers (application side)")
+    d.timeseries(
+        "Messages by delivery outcome",
+        [("sum by (outcome) (rate(kafka_producer_messages_total[1m]))", "{{outcome}}")],
+        "ops",
+        stack=True,
+        desc="delivered / failed (lost: needs paging) / dlq (poison message parked)",
+    )
+    d.timeseries(
+        "Delivery latency (produce -> broker ack)",
+        [
+            (
+                "histogram_quantile(0.99, sum by (topic, le) (rate(kafka_producer_delivery_seconds_bucket[5m])))",
+                "p99 {{topic}}",
+            ),
+            (
+                "histogram_quantile(0.5, sum by (topic, le) (rate(kafka_producer_delivery_seconds_bucket[5m])))",
+                "p50 {{topic}}",
+            ),
+        ],
+        "s",
+    )
+    d.timeseries(
+        "Producer queue depth",
+        [("max(kafka_producer_queue_messages)", "queued")],
+        "short",
+        threshold=50000,
+    )
+    d.timeseries(
+        "Retries and transactions",
+        [
+            ("sum by (topic) (rate(kafka_producer_retries_total[5m]))", "retries {{topic}}"),
+            ("sum by (outcome) (rate(kafka_producer_transactions_total[5m]))", "txn {{outcome}}"),
+        ],
+        "ops",
+    )
+    return d
+
+
+def feature_freshness() -> Dash:
+    d = Dash("feature-freshness", "Feature store: freshness and quality", ["features", "ml", "slo"])
+    d.variable("region", "label_values(feature_update_lag_seconds, region_id)")
+    d.variable("group", "label_values(feature_update_lag_seconds, feature_group)")
+    sel = 'region_id=~"$region", feature_group=~"$group"'
+    d.row("Freshness")
+    d.stat(
+        "Stale feature groups",
+        f"count(feature_stale{{{sel}}} == 1) or vector(0)",
+        "short",
+        thresholds=[(None, GREEN), (1, YELLOW), (5, RED)],
+        desc="Each group is judged against its own max staleness (config/features/feature_groups.yaml)",
+    )
+    d.stat(
+        "Regions with no features",
+        'count(feature_missing{region_id=~"$region"} == 1) or vector(0)',
+        "short",
+        thresholds=[(None, GREEN), (1, RED)],
+    )
+    d.stat(
+        "Worst lag",
+        f"max(feature_update_lag_seconds{{{sel}}})",
+        "s",
+        thresholds=[(None, GREEN), (30, YELLOW), (60, RED)],
+    )
+    d.stat(
+        "Monitor last ran",
+        "time() - feature_quality_last_run_timestamp_seconds",
+        "s",
+        thresholds=[(None, GREEN), (60, YELLOW), (120, RED)],
+        desc="If this grows the staleness numbers above are frozen, not good news",
+    )
+    d.timeseries(
+        "Update lag by feature group (max over regions)",
+        [(f"max by (feature_group) (feature_update_lag_seconds{{{sel}}})", "{{feature_group}}")],
+        "s",
+        threshold=60,
+        w=24,
+        desc="Dashed line = 60s: the real-time supply staleness SLO",
+    )
+    d.timeseries(
+        "Update lag by region",
+        [
+            (
+                f"max by (region_id, feature_group) (feature_update_lag_seconds{{{sel}}})",
+                "{{region_id}} / {{feature_group}}",
+            )
+        ],
+        "s",
+        w=24,
+    )
+    d.row("Data quality")
+    d.timeseries(
+        "Null rate by feature",
+        [("feature_null_rate", "{{feature}}")],
+        "percentunit",
+        threshold=0.05,
+    )
+    d.timeseries(
+        "Outlier rate by feature",
+        [("feature_outlier_rate", "{{feature}}")],
+        "percentunit",
+        threshold=0.02,
+    )
+    d.timeseries(
+        "Drift (PSI vs training reference)",
+        [("feature_drift_psi", "{{feature}}")],
+        "short",
+        threshold=0.25,
+        desc="PSI < 0.1 stable, 0.1-0.25 watch, > 0.25 retrain",
+    )
+    d.timeseries(
+        "Quality check cycles",
+        [("sum by (outcome) (rate(feature_quality_check_runs_total[5m]))", "{{outcome}}")],
+        "ops",
+    )
+    return d
+
+
+def ml_inference() -> Dash:
+    d = Dash("ml-inference", "ML: inference latency and accuracy", ["ml"])
+    d.row("Inference (budget: P99 < 10ms)")
+    d.stat(
+        "P99 inference",
+        "max(histogram_quantile(0.99, sum by (model, le) (rate(ml_inference_duration_seconds_bucket[5m]))))",
+        "s",
+        thresholds=[(None, GREEN), (0.007, YELLOW), (0.01, RED)],
+    )
+    d.stat("Inferences / s", "sum(rate(ml_inference_duration_seconds_count[1m]))", "ops")
+    d.timeseries(
+        "Latency by model",
+        [
+            (
+                "histogram_quantile(0.99, sum by (model, le) (rate(ml_inference_duration_seconds_bucket[5m])))",
+                "p99 {{model}}",
+            ),
+            (
+                "histogram_quantile(0.5, sum by (model, le) (rate(ml_inference_duration_seconds_bucket[5m])))",
+                "p50 {{model}}",
+            ),
+        ],
+        "s",
+        threshold=0.01,
+        w=12,
+    )
+    d.timeseries(
+        "Latency by horizon",
+        [
+            (
+                "histogram_quantile(0.99, sum by (horizon, le) (rate(ml_inference_duration_seconds_bucket[5m])))",
+                "p99 h={{horizon}}",
+            )
+        ],
+        "s",
+        threshold=0.01,
+        w=12,
+    )
+    d.row("Accuracy (target: MAPE < 15%)")
+    d.timeseries(
+        "Rolling MAPE by horizon",
+        [("ml_model_mape", "{{model}} h={{horizon}}")],
+        "percentunit",
+        threshold=0.15,
+        w=24,
+    )
+    d.stat(
+        "Worst MAPE",
+        "max(ml_model_mape)",
+        "percentunit",
+        thresholds=[(None, GREEN), (0.15, YELLOW), (0.18, RED)],
+    )
+    d.timeseries_sql(
+        "Model performance history (ClickHouse)",
+        "SELECT toStartOfHour(evaluated_at) AS time, concat(model_name, ' h=', toString(horizon_min)) AS metric, avg(mape) AS value "
+        "FROM model_performance WHERE $__timeFilter(evaluated_at) GROUP BY time, metric ORDER BY time",
+        unit="percentunit",
+    )
+    return d
+
+
+def business() -> Dash:
+    d = Dash("business", "Business: demand and pricing", ["business"], refresh="1m")
+    d.row("Demand (from ClickHouse)")
+    d.timeseries_sql(
+        "Events per hour by type",
+        "SELECT hour AS time, 'searches' AS metric, sum(searches) AS value FROM demand_hourly "
+        "WHERE $__timeFilter(hour) GROUP BY hour "
+        "UNION ALL SELECT hour, 'bookings', sum(bookings) FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour "
+        "UNION ALL SELECT hour, 'cancels', sum(cancels) FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour "
+        "ORDER BY time",
+        w=24,
+    )
+    d.timeseries_sql(
+        "Search -> booking conversion by region",
+        "SELECT hour AS time, region_id AS metric, sum(bookings) / greatest(sum(searches), 1) AS value "
+        "FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour, region_id ORDER BY time",
+        unit="percentunit",
+    )
+    d.table_sql(
+        "Top regions (selected range)",
+        "SELECT region_id, sum(searches) AS searches, sum(bookings) AS bookings, uniqMerge(users) AS users "
+        "FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY region_id ORDER BY searches DESC LIMIT 20",
+    )
+    d.row("Pipeline throughput (from Prometheus)")
+    d.timeseries(
+        "Accepted events / s",
+        [
+            (
+                'sum by (event_type) (rate(ingestion_events_total{outcome="accepted"}[5m]))',
+                "{{event_type}}",
+            )
+        ],
+        "ops",
+        stack=True,
+    )
+    d.timeseries(
+        "Rate-limited share of traffic",
+        [
+            (
+                'sum(rate(ingestion_events_total{outcome="rate_limited"}[5m])) / clamp_min(sum(rate(ingestion_events_total[5m])), 1e-9)',
+                "rate limited",
+            )
+        ],
+        "percentunit",
+        threshold=0.05,
+    )
+    return d
+
+
+def data_stores() -> Dash:
+    d = Dash("data-stores", "Data stores: Redis, Postgres, ClickHouse, Flink", ["infra"])
+    d.row("Redis")
+    d.timeseries(
+        "Memory used / max",
+        [
+            ("redis_memory_used_bytes", "used {{redis}} {{instance}}"),
+            ("redis_memory_max_bytes > 0", "max {{redis}} {{instance}}"),
+        ],
+        "bytes",
+    )
+    d.timeseries(
+        "Commands / s",
+        [("sum by (redis) (rate(redis_commands_processed_total[1m]))", "{{redis}}")],
+        "ops",
+    )
+    d.timeseries(
+        "Evictions and rejected connections",
+        [
+            ("sum by (redis) (rate(redis_evicted_keys_total[5m]))", "evicted {{redis}}"),
+            ("sum by (redis) (rate(redis_rejected_connections_total[5m]))", "rejected {{redis}}"),
+        ],
+        "ops",
+    )
+    d.timeseries(
+        "Cluster state",
+        [
+            ("redis_cluster_state", "ok=1 {{instance}}"),
+            ("redis_cluster_known_nodes", "nodes {{instance}}"),
+        ],
+        "short",
+    )
+    d.row("PostgreSQL")
+    d.timeseries(
+        "Connections vs max",
+        [
+            ("sum(pg_stat_activity_count)", "active+idle"),
+            ("max(pg_settings_max_connections)", "max_connections"),
+        ],
+        "short",
+    )
+    d.timeseries(
+        "Replication lag", [("pg_replication_lag_seconds", "{{instance}}")], "s", threshold=30
+    )
+    d.timeseries(
+        "Transactions / s",
+        [
+            ("sum(rate(pg_stat_database_xact_commit[1m]))", "commit"),
+            ("sum(rate(pg_stat_database_xact_rollback[1m]))", "rollback"),
+        ],
+        "ops",
+    )
+    d.row("ClickHouse")
+    d.timeseries(
+        "Queries and inserts",
+        [
+            ("rate(ClickHouseProfileEvents_Query[1m])", "queries"),
+            ("rate(ClickHouseProfileEvents_InsertedRows[1m])", "rows inserted"),
+        ],
+        "ops",
+    )
+    d.timeseries(
+        "Active parts (merge pressure)",
+        [("ClickHouseAsyncMetrics_NumberOfPartsTotal", "parts")],
+        "short",
+    )
+    d.row("Flink")
+    d.timeseries(
+        "Checkpoints",
+        [
+            ("flink_jobmanager_job_numberOfCompletedCheckpoints", "completed"),
+            ("flink_jobmanager_job_numberOfFailedCheckpoints", "failed"),
+        ],
+        "short",
+    )
+    d.timeseries(
+        "Last checkpoint duration", [("flink_jobmanager_job_lastCheckpointDuration", "ms")], "ms"
+    )
+    d.timeseries(
+        "Records in / out per second",
+        [
+            ("sum(flink_taskmanager_job_task_operator_numRecordsInPerSecond)", "in"),
+            ("sum(flink_taskmanager_job_task_operator_numRecordsOutPerSecond)", "out"),
+        ],
+        "ops",
+    )
+    return d
+
+
+DASHBOARDS = {
+    "api-overview": api_overview,
+    "kafka": kafka,
+    "feature-freshness": feature_freshness,
+    "ml-inference": ml_inference,
+    "business": business,
+    "data-stores": data_stores,
+}
+
+
+def render(builder) -> str:
+    return json.dumps(builder().build(), indent=2, sort_keys=True) + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true", help="fail if committed dashboards are stale")
+    args = ap.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    stale = []
+    for name, builder in DASHBOARDS.items():
+        path, text = OUT / f"{name}.json", render(builder)
+        if args.check:
+            if not path.exists() or path.read_text(encoding="utf-8") != text:
+                stale.append(path.name)
+        else:
+            path.write_text(text, encoding="utf-8", newline="\n")
+            print(f"wrote {path.relative_to(OUT.parents[2])}")
+    if stale:
+        print("stale dashboards (run scripts/gen_grafana_dashboards.py):", ", ".join(stale))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

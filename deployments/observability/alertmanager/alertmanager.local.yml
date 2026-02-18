@@ -1,0 +1,13 @@
+# Used when PAGERDUTY_ROUTING_KEY is unset (local dev): same routing tree, nothing is sent
+# anywhere; alerts are visible at http://localhost:9093.
+route:
+  receiver: blackhole
+  group_by: [alertname, service, region_id]
+  group_wait: 10s
+  group_interval: 1m
+receivers:
+  - name: blackhole
+inhibit_rules:
+  - source_matchers: [severity="critical"]
+    target_matchers: [severity="warning"]
+    equal: [alertname, service]

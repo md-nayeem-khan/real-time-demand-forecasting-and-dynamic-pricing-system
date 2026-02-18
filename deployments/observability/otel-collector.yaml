@@ -1,0 +1,33 @@
+# Services export 100% of spans; sampling is decided HERE (tail sampling) because only the
+# collector sees the whole trace: keep every error and every slow (>100ms) trace, plus 1% of the rest.
+receivers:
+  otlp:
+    protocols:
+      grpc: { endpoint: 0.0.0.0:4317 }
+      http: { endpoint: 0.0.0.0:4318 }
+
+processors:
+  memory_limiter: { check_interval: 1s, limit_mib: 200, spike_limit_mib: 50 }
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    expected_new_traces_per_sec: 1000
+    policies:
+      - { name: errors, type: status_code, status_code: { status_codes: [ERROR] } }
+      - { name: slow, type: latency, latency: { threshold_ms: 100 } }
+      - { name: baseline, type: probabilistic, probabilistic: { sampling_percentage: 1 } }
+  batch: { timeout: 2s, send_batch_size: 512 }
+
+exporters:
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls: { insecure: true }
+
+service:
+  telemetry:
+    metrics: { address: 0.0.0.0:8888 }
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, tail_sampling, batch]
+      exporters: [otlp/jaeger]

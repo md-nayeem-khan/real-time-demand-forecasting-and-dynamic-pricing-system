@@ -1,0 +1,23 @@
+# Tails every container's stdout via the Docker API. Only containers from this compose project
+# that opt in by emitting JSON are parsed downstream (Logstash); anything else is kept as plain text.
+filebeat.autodiscover:
+  providers:
+    - type: docker
+      hints.enabled: false
+      templates:
+        - condition:
+            contains: { docker.container.image: "pricing-system/" }
+          config:
+            - type: container
+              paths: ["/var/lib/docker/containers/${data.docker.container.id}/*.log"]
+
+processors:
+  - add_docker_metadata: ~
+  - drop_fields:
+      fields: ["agent", "ecs", "input", "log.offset", "host"]
+      ignore_missing: true
+
+output.logstash:
+  hosts: ["logstash:5044"]
+
+logging.level: warning

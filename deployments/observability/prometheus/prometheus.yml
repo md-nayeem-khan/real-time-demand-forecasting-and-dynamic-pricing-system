@@ -1,0 +1,50 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels: { cluster: local, region: local }
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs: [{ targets: ["alertmanager:9093"] }]
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs: [{ targets: ["localhost:9090"] }]
+
+  # ---- our services ----------------------------------------------------------
+  - job_name: ingestion-api
+    metrics_path: /metrics
+    static_configs: [{ targets: ["ingestion-api:8001"] }]
+  - job_name: feature-quality-monitor
+    static_configs: [{ targets: ["feature-quality-monitor:8002"] }]
+  # pricing-api / ml-inference jobs are added with issues #11/#16 (their metrics are already
+  # defined in src/common/metrics.py, so dashboards and alert rules work the moment they appear).
+
+  # ---- data plane ------------------------------------------------------------------
+  - job_name: redpanda
+    metrics_path: /public_metrics
+    static_configs: [{ targets: ["redpanda-0:9644", "redpanda-1:9644", "redpanda-2:9644"] }]
+  - job_name: kafka-lag-exporter
+    static_configs: [{ targets: ["kafka-lag-exporter:8003"] }]
+  - job_name: redis
+    static_configs: [{ targets: ["redis-exporter:9121"], labels: { redis: cache } }]
+  - job_name: redis-cluster
+    static_configs: [{ targets: ["redis-cluster-exporter:9121"], labels: { redis: feature-store } }]
+  - job_name: postgres
+    static_configs: [{ targets: ["postgres-exporter:9187"] }]
+  - job_name: clickhouse
+    static_configs: [{ targets: ["clickhouse:9363"] }]
+  - job_name: minio
+    metrics_path: /minio/v2/metrics/cluster
+    static_configs: [{ targets: ["minio:9000"] }]
+  - job_name: flink
+    static_configs: [{ targets: ["flink-jobmanager:9249", "flink-taskmanager:9249"] }]
+
+  # ---- observability stack itself ------------------------------------------------------
+  - job_name: otel-collector
+    static_configs: [{ targets: ["otel-collector:8888"] }]
+  - job_name: alertmanager
+    static_configs: [{ targets: ["alertmanager:9093"] }]

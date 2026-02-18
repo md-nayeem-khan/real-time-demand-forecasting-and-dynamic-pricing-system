@@ -1,0 +1,39 @@
+# SLOs: API P99 < 50ms, availability 99.9% (error budget 0.1%).
+# Availability uses multi-window multi-burn-rate alerts (Google SRE workbook): a fast burn
+# pages within minutes, a slow burn opens a ticket before the monthly budget is gone, and
+# requiring BOTH a long and a short window stops pages from lingering after recovery.
+groups:
+  - name: slo
+    rules:
+      - alert: ApiLatencySloBreach
+        expr: service:http_request_duration_seconds:p99_5m > 0.05
+        for: 5m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "{{ $labels.service }} P99 latency {{ $value | humanizeDuration }} > 50ms SLO"
+          runbook: docs/runbooks/api-latency.md
+      - alert: ApiErrorRateHigh
+        expr: service:http_errors:ratio_rate5m > 0.01
+        for: 5m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "{{ $labels.service }} 5xx ratio {{ $value | humanizePercentage }} (> 1%)"
+          runbook: docs/runbooks/api-errors.md
+      - alert: ErrorBudgetFastBurn
+        expr: service:http_errors:ratio_rate1h > (14.4 * 0.001) and service:http_errors:ratio_rate5m > (14.4 * 0.001)
+        for: 2m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "{{ $labels.service }} burning 99.9% error budget 14x too fast (2% of monthly budget per hour)"
+      - alert: ErrorBudgetSlowBurn
+        expr: service:http_errors:ratio_rate6h > (6 * 0.001) and service:http_errors:ratio_rate30m > (6 * 0.001)
+        for: 15m
+        labels: { severity: warning, team: platform }
+        annotations:
+          summary: "{{ $labels.service }} burning error budget 6x too fast (5% of budget per 6h)"
+      - alert: ServiceTrafficDropped
+        expr: service:http_requests:rate5m < 0.2 * (service:http_requests:rate5m offset 1h) and (service:http_requests:rate5m offset 1h) > 1
+        for: 10m
+        labels: { severity: warning, team: platform }
+        annotations:
+          summary: "{{ $labels.service }} traffic fell >80% vs an hour ago (upstream outage or broken client?)"

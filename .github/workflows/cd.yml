@@ -1,0 +1,99 @@
+name: CD
+
+# Runs after CI succeeds on main. Staging deploys automatically; each production region is a
+# separate job behind a GitHub Environment with required reviewers, deployed one region at a time
+# (max-parallel: 1) so a bad release is caught in the first region, not all three.
+on:
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Image tag to deploy (default sha-<head>)
+        required: false
+
+permissions:
+  id-token: write       # OIDC -> cloud role; no long-lived cloud keys in GitHub
+  contents: read
+
+env:
+  CHART: deployments/kubernetes/helm/pricing-system
+  IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/pricing-system-api
+
+jobs:
+  guard:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+    steps:
+      - id: t
+        env:
+          INPUT_TAG: ${{ inputs.image_tag }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          TAG="${INPUT_TAG:-sha-$HEAD_SHA}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  staging:
+    needs: guard
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with: { version: v3.16.4 }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.STAGING_REGION }}
+      - run: aws eks update-kubeconfig --name "${{ vars.STAGING_CLUSTER }}"
+      - name: Deploy (auto-rollback on failure)
+        run: |
+          helm upgrade --install pricing-system $CHART \
+            --namespace pricing --create-namespace \
+            -f $CHART/values-prod.yaml -f $CHART/values-${{ vars.STAGING_REGION }}.yaml \
+            --set global.environment=staging \
+            --set image.repository=$IMAGE_REPO --set image.tag=${{ needs.guard.outputs.tag }} \
+            --atomic --wait --timeout 8m
+      - name: Smoke test
+        run: |
+          kubectl -n pricing run smoke-$RANDOM --rm -i --restart=Never --image=curlimages/curl -- \
+            curl -sf http://pricing-system-ingestion-api.pricing.svc/ready
+
+  production:
+    needs: [guard, staging]
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1          # one region at a time; a failure stops the rollout
+      fail-fast: true
+      matrix:
+        region: [us-east-1, eu-west-1, ap-southeast-1]
+    environment: production-${{ matrix.region }}   # protection rules (reviewers) per region
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with: { version: v3.16.4 }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ matrix.region }}
+      - run: aws eks update-kubeconfig --name "pricing-${{ matrix.region }}"
+      - name: Deploy (auto-rollback on failure)
+        run: |
+          helm upgrade --install pricing-system $CHART \
+            --namespace pricing --create-namespace \
+            -f $CHART/values-prod.yaml -f $CHART/values-${{ matrix.region }}.yaml \
+            --set image.repository=$IMAGE_REPO --set image.tag=${{ needs.guard.outputs.tag }} \
+            --atomic --wait --timeout 10m
+      - name: Smoke test
+        run: |
+          kubectl -n pricing run smoke-$RANDOM --rm -i --restart=Never --image=curlimages/curl -- \
+            curl -sf http://pricing-system-ingestion-api.pricing.svc/ready
+      - name: Register Kafka Connect sinks
+        if: ${{ vars.CONNECT_URL != '' }}
+        run: |
+          pip install httpx
+          python scripts/register_connectors.py --url "${{ vars.CONNECT_URL }}"

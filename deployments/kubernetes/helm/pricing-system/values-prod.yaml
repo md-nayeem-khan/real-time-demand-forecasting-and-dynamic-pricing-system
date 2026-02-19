@@ -1,0 +1,20 @@
+# Production baseline: layered under a regional file (values-<region>.yaml).
+global:
+  environment: production
+serviceMonitor:
+  enabled: true
+  labels: { release: kube-prometheus-stack }
+services:
+  ingestion-api:
+    hpa: { minReplicas: 6, maxReplicas: 60 }
+    pdb: { minAvailable: 4 }
+    resources:
+      requests: { cpu: "1", memory: 512Mi }
+      limits:   { cpu: "2", memory: 1Gi }
+    ingress:
+      enabled: true
+      className: nginx
+      annotations:
+        nginx.ingress.kubernetes.io/proxy-body-size: 1m
+        nginx.ingress.kubernetes.io/limit-rps: "2000"
+        cert-manager.io/cluster-issuer: letsencrypt

@@ -1,0 +1,38 @@
+{{- range $name, $svc := .Values.services }}
+{{- if and $svc.enabled $svc.hpa $svc.hpa.enabled }}
+{{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "pricing.svcname" $ctx }}
+  labels: {{- include "pricing.labels" $ | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "pricing.svcname" $ctx }}
+  minReplicas: {{ $svc.hpa.minReplicas }}
+  maxReplicas: {{ $svc.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: {{ $svc.hpa.targetCPUUtilizationPercentage }} }
+    {{- if $svc.hpa.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target: { type: Utilization, averageUtilization: {{ $svc.hpa.targetMemoryUtilizationPercentage }} }
+    {{- end }}
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0          # react to a traffic spike immediately
+      policies:
+        - { type: Percent, value: 100, periodSeconds: 30 }
+    scaleDown:
+      stabilizationWindowSeconds: {{ ($svc.hpa.scaleDown).stabilizationWindowSeconds | default 300 }}
+      policies:
+        - { type: Percent, value: 20, periodSeconds: 60 }   # shed slowly: spikes come back
+{{- end }}
+{{- end }}

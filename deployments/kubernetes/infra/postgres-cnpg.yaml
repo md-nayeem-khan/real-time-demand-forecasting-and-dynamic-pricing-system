@@ -1,0 +1,83 @@
+# Production PostgreSQL via the CloudNativePG operator (https://cloudnative-pg.io).
+# Requires the operator installed in the cluster and the Secrets referenced below.
+# The compose stack (primary + replica + PgBouncer + WAL archive to MinIO) mirrors this topology.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pricing-pg
+  namespace: data
+spec:
+  instances: 3                       # 1 primary + 2 replicas, spread across zones
+  imageName: ghcr.io/cloudnative-pg/postgresql:17
+  primaryUpdateStrategy: unsupervised
+  enableSuperuserAccess: false
+
+  postgresql:
+    parameters:
+      max_connections: "200"         # clients connect through PgBouncer, so this stays small
+      shared_buffers: 1GB
+      wal_compression: "on"
+      archive_timeout: 60s           # bounds RPO for PITR
+    synchronous:                     # one synchronous replica: no committed write is lost on failover
+      method: any
+      number: 1
+
+  bootstrap:
+    initdb:
+      database: pricing
+      owner: pricing
+      secret: { name: pricing-pg-app }
+
+  storage:
+    size: 100Gi
+    storageClass: gp3
+  walStorage:
+    size: 20Gi
+    storageClass: gp3
+
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: topology.kubernetes.io/zone
+
+  resources:
+    requests: { cpu: "2", memory: 4Gi }
+    limits:   { cpu: "4", memory: 4Gi }
+
+  backup:
+    retentionPolicy: 14d
+    barmanObjectStore:
+      destinationPath: s3://pricing-pg-backups/
+      s3Credentials:
+        inheritFromIAMRole: true     # IRSA, no static keys
+      wal: { compression: gzip, maxParallel: 4 }
+      data: { compression: gzip }
+
+  monitoring:
+    enablePodMonitor: true
+---
+# Base backup every 6 hours; with continuous WAL archiving this gives point-in-time recovery.
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: pricing-pg-base
+  namespace: data
+spec:
+  schedule: "0 0 */6 * * *"          # CNPG uses a 6-field cron (seconds first)
+  backupOwnerReference: self
+  cluster: { name: pricing-pg }
+---
+# Connection pooling (transaction mode), the in-cluster equivalent of the compose PgBouncer.
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: pricing-pg-pooler
+  namespace: data
+spec:
+  cluster: { name: pricing-pg }
+  instances: 3
+  type: rw
+  pgbouncer:
+    poolMode: transaction
+    parameters:
+      max_client_conn: "2000"
+      default_pool_size: "25"

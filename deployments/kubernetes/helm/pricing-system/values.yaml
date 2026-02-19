@@ -1,0 +1,129 @@
+# Defaults are production-shaped but harmless; values-prod.yaml and values-<region>.yaml layer on top.
+#   helm upgrade --install pricing-system . -f values-prod.yaml -f values-us-east-1.yaml
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/md-nayeem-khan/pricing-system-api
+  tag: ""                      # CI sets this to the git SHA; empty falls back to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+global:
+  environment: production
+  region: us-east-1            # DEPLOYMENT region (not a pricing region_id)
+
+# Non-secret settings -> ConfigMap -> env of every service (see src/common/config.py)
+config:
+  LOG_LEVEL: INFO
+  LOG_JSON: "true"
+  KAFKA_BOOTSTRAP_SERVERS: redpanda.streaming.svc:9092
+  KAFKA_SECURITY_PROTOCOL: SASL_SSL
+  KAFKA_SASL_MECHANISM: SCRAM-SHA-512
+  SCHEMA_REGISTRY_URL: http://redpanda.streaming.svc:8081
+  REDIS_URL: redis://redis-cache.data.svc:6379/0
+  REDIS_CLUSTER_NODES: redis-features-0.data.svc:6379,redis-features-1.data.svc:6379,redis-features-2.data.svc:6379
+  REDIS_CLUSTER_REMAP_LOCALHOST: "false"
+  CLICKHOUSE_HOST: clickhouse.data.svc
+  OTEL_ENABLED: "true"
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability.svc:4317
+  INGESTION_HOT_REGIONS: ""
+
+# Secrets are NEVER rendered by this chart. Point at a Secret created by External Secrets /
+# Sealed Secrets / the cloud secret manager CSI driver. Required keys are listed below;
+# every key present in the Secret is exposed as an env var of the same name.
+secrets:
+  existingSecret: pricing-system-secrets
+  # keys: KAFKA_SASL_USERNAME KAFKA_SASL_PASSWORD REDIS_PASSWORD DATABASE_URL CLICKHOUSE_PASSWORD
+  #       INGESTION_HASH_SALT S3_ACCESS_KEY S3_SECRET_KEY
+
+serviceAccount:
+  create: true
+  annotations: {}               # e.g. eks.amazonaws.com/role-arn for IRSA
+  name: ""
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile: { type: RuntimeDefault }
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: { drop: ["ALL"] }
+
+# Spread replicas across zones AND nodes so one AZ loss never takes the service down.
+topologySpread:
+  enabled: true
+  maxSkew: 1
+
+networkPolicy:
+  enabled: true
+  ingressFrom:                  # namespaces allowed to call the API / scrape metrics
+    - { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } } }
+    - { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: observability } } }
+
+serviceMonitor:
+  enabled: false                # set true where prometheus-operator CRDs exist
+  interval: 15s
+  labels: {}
+
+services:
+  ingestion-api:
+    enabled: true
+    command: ["uvicorn", "src.ingestion.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--proxy-headers"]
+    port: 8001
+    replicas: 3                 # ignored when the HPA is enabled
+    env: {}
+    resources:
+      requests: { cpu: 500m, memory: 256Mi }
+      limits:   { cpu: "1",  memory: 512Mi }
+    # startup absorbs slow cold starts (schema registry fetch) without loosening liveness;
+    # readiness gates traffic on dependencies (/ready); liveness only checks the process (/health)
+    # so a Redis outage never restart-loops healthy pods.
+    probes:
+      startup:   { path: /health, periodSeconds: 3, failureThreshold: 30 }
+      liveness:  { path: /health, periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 3 }
+      readiness: { path: /ready,  periodSeconds: 5,  timeoutSeconds: 2, failureThreshold: 2 }
+    hpa:
+      enabled: true
+      minReplicas: 3
+      maxReplicas: 30
+      targetCPUUtilizationPercentage: 60
+      targetMemoryUtilizationPercentage: 80
+      scaleDown: { stabilizationWindowSeconds: 300 }
+    pdb: { minAvailable: 2 }
+    terminationGracePeriodSeconds: 45   # drain in-flight requests + flush the Kafka producer
+    service: { type: ClusterIP, port: 80 }
+    ingress:
+      enabled: false
+      className: nginx
+      annotations: {}
+      hosts: []                 # [{host: events.example.com, path: /}]
+      tls: []
+
+  feature-quality-monitor:
+    enabled: true
+    command: ["python", "-m", "src.features.quality.service"]
+    port: 8002
+    replicas: 1                 # a singleton by design: two monitors would double-count drift windows
+    # ConfigMap holding feature_reference.json (output of the training pipeline), mounted at
+    # /app/artifacts/training. Empty => drift detection is off (staleness/null/outlier checks still run).
+    referenceConfigMap: ""
+    env:
+      QUALITY_METRICS_PORT: "8002"
+      QUALITY_INTERVAL_SECONDS: "15"
+    resources:
+      requests: { cpu: 100m, memory: 192Mi }
+      limits:   { cpu: 500m, memory: 384Mi }
+    probes:
+      startup:   { path: /metrics, periodSeconds: 3, failureThreshold: 30 }
+      liveness:  { path: /metrics, periodSeconds: 20, timeoutSeconds: 3, failureThreshold: 3 }
+      readiness: { path: /metrics, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 2 }
+    hpa: { enabled: false }
+    pdb: { enabled: false }
+    terminationGracePeriodSeconds: 20
+    service: { type: ClusterIP, port: 8002 }
+    ingress: { enabled: false }

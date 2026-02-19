@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.11"          # matches deployments/docker/Dockerfile.api
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip, cache-dependency-path: requirements*.txt }
+      - run: pip install ruff black pyyaml
+      - run: ruff check .
+      - run: black --check .
+      - name: Generated Grafana dashboards are committed and current
+        run: python scripts/gen_grafana_dashboards.py --check
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip, cache-dependency-path: requirements*.txt }
+      - run: pip install -r requirements-dev.txt
+      - name: Unit tests (fast set; ML training tests run in the nightly job)
+        run: pytest tests/unit --cov=src --cov-report=xml --cov-report=term-missing:skip-covered
+      - uses: actions/upload-artifact@v4
+        with: { name: coverage, path: coverage.xml }
+
+  config-validation:
+    # Everything that can be checked without running it: compose files, Helm chart, alert rules.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker compose config (all profiles)
+        run: docker compose --profile "*" config -q
+      - uses: azure/setup-helm@v4
+        with: { version: v3.16.4 }
+      - name: helm lint + template for every region overlay
+        working-directory: deployments/kubernetes/helm
+        run: |
+          helm lint pricing-system
+          for region in us-east-1 eu-west-1 ap-southeast-1; do
+            helm lint pricing-system -f pricing-system/values-prod.yaml -f pricing-system/values-$region.yaml
+            helm template pricing-system pricing-system \
+              -f pricing-system/values-prod.yaml -f pricing-system/values-$region.yaml > /tmp/$region.yaml
+          done
+      - name: kubeconform (schema-validate rendered manifests)
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
+          ./kubeconform -strict -summary -ignore-missing-schemas /tmp/us-east-1.yaml /tmp/eu-west-1.yaml /tmp/ap-southeast-1.yaml
+      - name: promtool check rules / config
+        run: |
+          docker run --rm -v "$PWD/deployments/observability/prometheus:/p" --entrypoint promtool \
+            prom/prometheus:v3.0.1 check rules /p/rules/*.yml
+      - name: amtool check-config
+        run: |
+          docker run --rm -v "$PWD/deployments/observability/alertmanager:/a" --entrypoint amtool \
+            prom/alertmanager:v0.28.1 check-config /a/alertmanager.local.yml
+
+  image:
+    needs: [lint, unit-tests]
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write, security-events: write }
+    outputs:
+      tag: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/pricing-system-api
+          tags: |
+            type=sha,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deployments/docker/Dockerfile.api
+          push: ${{ github.event_name == 'push' }}
+          load: ${{ github.event_name != 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Trivy scan (fail on fixable CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository_owner }}/pricing-system-api:sha-${{ github.sha }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+        if: github.event_name == 'push'
+
+  integration:
+    # Live Compose stack: Redpanda cluster + Redis cluster + ingestion API, then `pytest -m integration`.
+    needs: [unit-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip, cache-dependency-path: requirements*.txt }
+      - run: pip install -r requirements-dev.txt
+      - name: Bring up core, streaming, features
+        run: |
+          docker compose --profile core --profile streaming --profile features up -d --build --wait --wait-timeout 300
+      - name: Integration tests
+        run: pytest tests/integration -m integration -v
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose --profile core --profile streaming --profile features logs --no-color --tail 200
+      - if: always()
+        run: docker compose --profile core --profile streaming --profile features down -v

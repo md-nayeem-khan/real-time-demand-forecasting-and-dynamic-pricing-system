@@ -1,0 +1,15 @@
+{{- range $name, $svc := .Values.services }}
+{{- if and $svc.enabled $svc.pdb (ne (toString $svc.pdb.enabled) "false") $svc.pdb.minAvailable }}
+{{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "pricing.svcname" $ctx }}
+  labels: {{- include "pricing.labels" $ | nindent 4 }}
+spec:
+  minAvailable: {{ $svc.pdb.minAvailable }}
+  selector:
+    matchLabels: {{- include "pricing.selector" $ctx | nindent 6 }}
+{{- end }}
+{{- end }}

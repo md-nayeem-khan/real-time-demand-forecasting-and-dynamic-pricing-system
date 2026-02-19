@@ -1,0 +1,100 @@
+{{- range $name, $svc := .Values.services }}
+{{- if $svc.enabled }}
+{{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pricing.svcname" $ctx }}
+  labels:
+    {{- include "pricing.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  {{- if not (and $svc.hpa $svc.hpa.enabled) }}
+  replicas: {{ $svc.replicas }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 25%, maxUnavailable: 0 }   # never dip below capacity during a rollout
+  selector:
+    matchLabels: {{- include "pricing.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "pricing.selector" $ctx | nindent 8 }}
+      annotations:
+        # roll pods when the (non-secret) config changes
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $svc.port | quote }}
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: {{ include "pricing.serviceAccountName" $ }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $svc.terminationGracePeriodSeconds | default 30 }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext: {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      {{- if $.Values.topologySpread.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ $.Values.topologySpread.maxSkew }}
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "pricing.selector" $ctx | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "pricing.selector" $ctx | nindent 14 }}
+      {{- end }}
+      containers:
+        - name: {{ $name }}
+          image: {{ include "pricing.image" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: {{- toYaml $svc.command | nindent 12 }}
+          ports:
+            - { name: http, containerPort: {{ $svc.port }}, protocol: TCP }
+          env:
+            - { name: SERVICE_NAME, value: {{ $name | quote }} }
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            {{- range $k, $v := $svc.env }}
+            - { name: {{ $k }}, value: {{ $v | quote }} }
+            {{- end }}
+          envFrom:
+            - configMapRef: { name: {{ include "pricing.fullname" $ }}-config }
+            - secretRef: { name: {{ $.Values.secrets.existingSecret }} }
+          resources: {{- toYaml $svc.resources | nindent 12 }}
+          securityContext: {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
+          startupProbe:
+            httpGet: { path: {{ $svc.probes.startup.path }}, port: http }
+            periodSeconds: {{ $svc.probes.startup.periodSeconds }}
+            failureThreshold: {{ $svc.probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet: { path: {{ $svc.probes.liveness.path }}, port: http }
+            periodSeconds: {{ $svc.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ $svc.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ $svc.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet: { path: {{ $svc.probes.readiness.path }}, port: http }
+            periodSeconds: {{ $svc.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ $svc.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ $svc.probes.readiness.failureThreshold }}
+          lifecycle:
+            # let the load balancer notice the pod is leaving before uvicorn stops accepting
+            preStop: { exec: { command: ["sleep", "5"] } }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            {{- if $svc.referenceConfigMap }}
+            - { name: feature-reference, mountPath: /app/artifacts/training, readOnly: true }
+            {{- end }}
+      volumes:
+        - { name: tmp, emptyDir: {} }
+        {{- if $svc.referenceConfigMap }}
+        - name: feature-reference
+          configMap: { name: {{ $svc.referenceConfigMap }} }
+        {{- end }}
+{{- end }}
+{{- end }}

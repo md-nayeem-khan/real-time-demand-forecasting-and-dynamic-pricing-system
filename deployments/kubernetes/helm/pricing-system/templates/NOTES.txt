@@ -1,0 +1,6 @@
+pricing-system {{ .Chart.AppVersion }} deployed to region {{ .Values.global.region }} ({{ .Values.global.environment }}).
+
+Required Secret "{{ .Values.secrets.existingSecret }}" must exist in this namespace (not managed by this chart).
+Check rollout:
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "pricing.fullname" . }}-ingestion-api
+  kubectl -n {{ .Release.Namespace }} get hpa

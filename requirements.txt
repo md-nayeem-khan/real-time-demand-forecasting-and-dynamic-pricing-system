@@ -2,6 +2,7 @@
 # monitor, tooling). ML deps live in requirements-ml.txt; the Flink image has
 # its own pinned set in requirements-flink.txt.
 fastapi>=0.115
+python-multipart>=0.0.18  # form-encoded OAuth2 token endpoint (FastAPI Form)
 uvicorn[standard]>=0.30
 pydantic>=2.8
 pydantic-settings>=2.4
@@ -22,3 +23,8 @@ SQLAlchemy>=2.0
 alembic>=1.13
 psycopg[binary]>=3.2
 clickhouse-connect>=0.8
+# Pricing API / engine (issues #13-#20)
+PyJWT>=2.9           # OAuth2 access tokens (HS256 keyring)
+cryptography>=43.0   # AES-256-GCM envelope encryption, local CA / TLS certificates
+grpcio>=1.66         # pricing engine gRPC server / client
+protobuf>=5.27

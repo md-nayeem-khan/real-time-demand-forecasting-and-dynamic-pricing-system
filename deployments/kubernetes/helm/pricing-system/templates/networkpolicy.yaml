@@ -15,4 +15,10 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from: {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+    # Pods of this release call each other (pricing API -> ml-inference gRPC).
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "pricing.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}

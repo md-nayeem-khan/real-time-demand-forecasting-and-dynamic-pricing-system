@@ -1,0 +1,77 @@
+# Pricing engine / API alerts (issues #13-#20). Latency and 5xx SLOs for pricing-api come from
+# slo.yml (service label); these cover pricing-specific failure modes.
+groups:
+  - name: pricing
+    rules:
+      - alert: PricingDegradedHigh
+        expr: sum(rate(pricing_degraded_total[5m])) / clamp_min(sum(rate(pricing_decisions_total[5m])), 1e-9) > 0.05
+        for: 5m
+        labels: { severity: warning, team: pricing }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of prices served from a fallback (forecast / supply / rules)"
+          runbook: docs/runbooks/pricing-degraded.md
+      - alert: PricingStaticFallback
+        expr: sum(rate(pricing_decisions_total{tier="static_base_price"}[5m])) > 0
+        for: 5m
+        labels: { severity: critical, team: pricing }
+        annotations:
+          summary: "Prices are being served at static base price (no forecast at all): surge is off"
+          runbook: docs/runbooks/pricing-degraded.md
+      - alert: PricingUnavailable
+        expr: sum(rate(http_requests_total{service="pricing-api",status="503"}[5m])) > 0
+        for: 2m
+        labels: { severity: critical, team: pricing }
+        annotations:
+          summary: "Pricing API answers 503 PRICING_UNAVAILABLE: every fallback tier failed"
+          runbook: docs/runbooks/pricing-degraded.md
+      - alert: CircuitBreakerOpen
+        expr: max by (dependency) (circuit_breaker_state) == 2
+        for: 2m
+        labels: { severity: warning, team: platform }
+        annotations:
+          summary: "Circuit breaker for {{ $labels.dependency }} has been open for 2 minutes"
+          runbook: docs/runbooks/pricing-degraded.md
+      - alert: PricingRulesStale
+        expr: max(pricing_rules_cache_age_seconds) > 300
+        for: 5m
+        labels: { severity: warning, team: pricing }
+        annotations:
+          summary: "Rule cache {{ $value | humanizeDuration }} old: PostgreSQL unreachable, admin changes are not applied"
+          runbook: docs/runbooks/pricing-degraded.md
+      - alert: PricingAuditDropped
+        expr: sum(increase(pricing_audit_events_total{outcome="dropped"}[10m])) > 0
+        for: 0m
+        labels: { severity: critical, team: pricing }
+        annotations:
+          summary: "{{ $value }} pricing decisions dropped from the audit buffer (Kafka down too long): compliance gap"
+          runbook: docs/runbooks/pricing-degraded.md
+      - alert: SurgeAtRegulatoryCap
+        expr: sum(rate(pricing_constraint_applied_total{constraint="regulatory_cap"}[15m])) > 0
+        for: 30m
+        labels: { severity: warning, team: pricing }
+        annotations:
+          summary: "Prices pinned at the regulatory surge cap for 30 min: demand exceeds what pricing may correct"
+      - alert: ApiRateLimitingHigh
+        expr: sum by (scope) (rate(api_rate_limited_total[5m])) > 10
+        for: 10m
+        labels: { severity: warning, team: platform }
+        annotations:
+          summary: "{{ $value | humanize }}/s requests rejected by the {{ $labels.scope }} rate limit"
+      - alert: AuthRefreshTokenReuse
+        expr: sum(increase(auth_events_total{event="refresh",outcome="reuse"}[15m])) > 0
+        for: 0m
+        labels: { severity: critical, team: security }
+        annotations:
+          summary: "Refresh-token reuse detected (possible token theft); the session family was revoked"
+      - alert: AuthFailuresSpike
+        expr: sum(rate(auth_events_total{outcome=~"denied|invalid"}[5m])) > 5
+        for: 10m
+        labels: { severity: warning, team: security }
+        annotations:
+          summary: "{{ $value | humanize }}/s failed authentications (credential stuffing / broken client?)"
+      - alert: PrivacyRequestFailing
+        expr: sum(increase(privacy_requests_total{outcome="failed"}[1h])) > 0
+        for: 0m
+        labels: { severity: warning, team: security }
+        annotations:
+          summary: "A GDPR request failed and is waiting for retry (30-day legal deadline)"

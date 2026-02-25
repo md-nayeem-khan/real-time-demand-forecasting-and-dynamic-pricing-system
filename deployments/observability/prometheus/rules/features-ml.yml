@@ -48,17 +48,94 @@ groups:
         annotations:
           summary: "{{ $labels.feature }} distribution drifted from training (PSI {{ $value | printf \"%.2f\" }}): consider retraining"
 
-  - name: ml
+  - name: ml-inference
     rules:
-      - alert: ModelAccuracyDegraded
-        expr: ml_model_mape > 0.18
-        for: 1h
+      - alert: InferenceServiceDown
+        expr: up{job="ml-inference"} == 0
+        for: 2m
+        labels: { severity: critical, team: ml-platform }
+        annotations:
+          summary: "ml-inference is down: forecasts stop refreshing and expire after 3 minutes (pricing falls back)"
+          runbook: docs/runbooks/model-degradation.md
+      - alert: InferenceErrorRateHigh
+        expr: |
+          sum by (model_version) (rate(ml_inference_requests_total{outcome=~"error|timeout"}[5m]))
+            / sum by (model_version) (rate(ml_inference_requests_total[5m])) > 0.01
+        for: 5m
+        labels: { severity: critical, team: ml-platform }
+        annotations:
+          summary: "{{ $labels.model_version }}: {{ $value | humanizePercentage }} of inference requests fail or time out"
+          runbook: docs/runbooks/model-degradation.md
+      - alert: InferenceLatencyHigh
+        expr: histogram_quantile(0.99, sum by (model_version, le) (rate(ml_inference_request_duration_seconds_bucket[5m]))) > 0.05
+        for: 10m
         labels: { severity: warning, team: ml-platform }
         annotations:
-          summary: "{{ $labels.model }} h{{ $labels.horizon }} MAPE {{ $value | humanizePercentage }} > 18% (target < 15%)"
+          summary: "{{ $labels.model_version }} inference P99 {{ $value | humanizeDuration }} > 50ms budget"
+          runbook: docs/runbooks/model-degradation.md
       - alert: ModelInferenceSlow
+        # Pure model time per micro-batch, without queueing: if THIS is slow the model itself is.
         expr: histogram_quantile(0.99, sum by (model, le) (rate(ml_inference_duration_seconds_bucket[5m]))) > 0.01
         for: 10m
         labels: { severity: warning, team: ml-platform }
         annotations:
-          summary: "{{ $labels.model }} inference P99 {{ $value | humanizeDuration }} > 10ms budget"
+          summary: "{{ $labels.model }} batch execution P99 {{ $value | humanizeDuration }} > 10ms"
+          runbook: docs/runbooks/model-degradation.md
+      - alert: ForecastRefreshStalled
+        expr: time() - forecast_refresh_last_success_timestamp_seconds > 180
+        for: 1m
+        labels: { severity: critical, team: ml-platform }
+        annotations:
+          summary: "No forecast written for {{ $value | humanizeDuration }}: Redis forecasts have expired, pricing is on the fallback ladder"
+          runbook: docs/runbooks/model-degradation.md
+
+  - name: model-monitoring
+    rules:
+      - alert: ModelAccuracyDegraded
+        # Online MAPE (served forecast vs observed bookings), all regions pooled. Target < 15%.
+        expr: ml_model_mape > 0.18
+        for: 1h
+        labels: { severity: warning, team: ml-platform }
+        annotations:
+          summary: "{{ $labels.model }} h{{ $labels.horizon }} online MAPE {{ $value | humanizePercentage }} > 18% (target < 15%)"
+          runbook: docs/runbooks/model-degradation.md
+      - alert: ModelRegionAccuracyDegraded
+        expr: ml_model_online_mape{region_id!="_all"} > 0.30 and ml_model_online_samples >= 30
+        for: 30m
+        labels: { severity: warning, team: ml-platform }
+        annotations:
+          summary: "{{ $labels.model_version }} h{{ $labels.horizon }} in {{ $labels.region_id }}: MAPE {{ $value | humanizePercentage }}"
+          runbook: docs/runbooks/model-degradation.md
+      - alert: PredictionDrift
+        expr: ml_prediction_drift_psi{region_id="_all"} > 0.25
+        for: 30m
+        labels: { severity: warning, team: ml-platform }
+        annotations:
+          summary: "{{ $labels.model_version }} forecasts drifted from their training distribution (PSI {{ $value | printf \"%.2f\" }})"
+          runbook: docs/runbooks/model-degradation.md
+      - alert: ModelInputDrift
+        expr: ml_feature_drift_share > 0.30
+        for: 15m
+        labels: { severity: warning, team: ml-platform }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of {{ $labels.model_version }}'s input features drifted (PSI > 0.25)"
+          runbook: docs/runbooks/model-degradation.md
+      - alert: RetrainRequested
+        expr: increase(ml_retrain_triggers_total{outcome=~"sent|dry_run"}[1h]) > 0
+        labels: { severity: warning, team: ml-platform }
+        annotations:
+          summary: "Automated retraining requested ({{ $labels.reason }}, {{ $labels.outcome }})"
+          runbook: docs/runbooks/model-degradation.md
+      - alert: RetrainTriggerFailing
+        expr: increase(ml_retrain_triggers_total{outcome="failed"}[30m]) > 0
+        labels: { severity: warning, team: ml-platform }
+        annotations:
+          summary: "The retraining webhook is failing: degradation was detected but no retrain started"
+          runbook: docs/runbooks/model-degradation.md
+      - alert: ModelMonitorDown
+        expr: time() - ml_model_monitor_last_run_timestamp_seconds > 120
+        for: 2m
+        labels: { severity: warning, team: ml-platform }
+        annotations:
+          summary: "The model monitor has not completed a cycle for 2 minutes: accuracy and drift alerts are blind"
+          runbook: docs/runbooks/model-degradation.md

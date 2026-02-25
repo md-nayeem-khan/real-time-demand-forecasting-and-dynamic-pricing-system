@@ -20,7 +20,7 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-extend-exclude = [".venv", "mlruns"]
+extend-exclude = [".venv", "mlruns", "src/grpc_gen"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
@@ -29,8 +29,15 @@ ignore = ["E501", "B008"]
 [tool.black]
 line-length = 100
 target-version = ["py310"]
+extend-exclude = "src/grpc_gen"
 
 [tool.mypy]
 python_version = "3.10"
 ignore_missing_imports = true
 check_untyped_defs = true
+
+[tool.bandit]
+exclude_dirs = ["tests", "src/grpc_gen"]
+# B108: "/tmp/models" defaults are model-cache paths inside the read-only
+# container (an emptyDir volume in Kubernetes), not shared temp files.
+skips = ["B108"]

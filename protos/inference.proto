@@ -1,0 +1,89 @@
+// ML inference service (issue #11).  Generated stubs: python scripts/gen_protos.py
+syntax = "proto3";
+
+package pricing.inference.v1;
+
+// One feature row. Features are sent by NAME so a client never has to know the model's column
+// order (the server maps names onto the order in the model manifest; unknown names are ignored,
+// missing ones become NaN -- XGBoost's learned missing-value branch).
+message FeatureRow {
+  map<string, double> features = 1;
+}
+
+message PredictRequest {
+  string region_id = 1;
+  string product_type = 2;
+  FeatureRow row = 3;
+  // Stable key for traffic splitting (canary / A/B). The refresher sends "region:product"; a user
+  // facing caller may send a hashed user id. Same key => same model version, every time.
+  string routing_key = 4;
+  // Pin a version (shadow evaluation, debugging). Empty = let the rollout decide.
+  string model_version = 5;
+  // Return TreeSHAP contributions for this row (slower: native XGBoost, not ONNX).
+  bool explain = 6;
+  // Skip the prediction cache (e.g. a freshly refreshed feature vector).
+  bool bypass_cache = 7;
+}
+
+message HorizonForecast {
+  int32 horizon_minutes = 1;
+  double demand = 2;          // expected bookings in the minute `horizon_minutes` ahead
+  double lower = 3;           // ~90% interval
+  double upper = 4;
+  double confidence = 5;      // 0..1, 1 - relative half-width of the interval
+}
+
+message Contribution {
+  string feature = 1;
+  double value = 2;           // raw feature value
+  double log_effect = 3;      // SHAP value in log (margin) space
+  double relative_effect = 4; // exp(log_effect) - 1: multiplicative effect on the forecast
+}
+
+message PredictResponse {
+  repeated HorizonForecast forecasts = 1;
+  string model_version = 2;
+  string variant = 3;         // champion | canary | pinned | experiment:<id>:<arm>
+  bool cached = 4;
+  double latency_ms = 5;
+  repeated Contribution contributions = 6;  // only when explain=true (horizon of interest: 5 min)
+  double base_demand = 7;                   // SHAP expected value, demand scale
+}
+
+message PredictBatchRequest {
+  repeated PredictRequest requests = 1;
+}
+
+message PredictBatchResponse {
+  repeated PredictResponse responses = 1;
+}
+
+message ModelStatusRequest {}
+
+message LoadedModel {
+  string version = 1;
+  repeated string features = 2;
+  repeated int32 horizons = 3;
+  string sha256 = 4;
+  string loaded_at = 5;
+}
+
+message RolloutStatus {
+  string champion = 1;
+  string canary = 2;
+  double canary_percent = 3;
+  string stage = 4;            // idle | canary | promoted | rolled_back
+  string last_change_reason = 5;
+  string updated_at = 6;
+}
+
+message ModelStatusResponse {
+  repeated LoadedModel models = 1;
+  RolloutStatus rollout = 2;
+}
+
+service InferenceService {
+  rpc Predict(PredictRequest) returns (PredictResponse);
+  rpc PredictBatch(PredictBatchRequest) returns (PredictBatchResponse);
+  rpc GetModelStatus(ModelStatusRequest) returns (ModelStatusResponse);
+}

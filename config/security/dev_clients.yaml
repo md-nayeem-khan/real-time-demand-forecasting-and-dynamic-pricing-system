@@ -1,0 +1,33 @@
+# DEVELOPMENT API clients (issue #17). Secrets are scrypt-hashed; the plaintext dev secrets are
+# '<client_id>-dev-secret' (documented in docs/security/api-security.md). Production mounts a
+# different file from Vault (AUTH_CLIENTS_FILE); config.py refuses this file in production.
+# Hash a new secret:  python -m src.security.auth
+clients:
+  - client_id: rider-app-backend
+    roles: [service]
+    description: "Rider app backend: prices, quote confirmation, experiment events"
+    secret_hash: "scrypt$GaWQgPjfrHLSa3eAyaJKfQ==$Jez1Eo4dLv4ULDsyH+S6C7Dm5NVs9TK2Wj/luHF+tkQ="
+  - client_id: dashboard-viewer
+    roles: [viewer]
+    description: "Read-only dashboards"
+    secret_hash: "scrypt$E0KNqdQ9si/ZLqeLb++Ciw==$zNeAtqQ1c9+kaS0RtI+beTsMMYlouFiUYDO7CwWnE4U="
+  - client_id: pricing-analyst
+    roles: [analyst]
+    description: "Explain decisions, read rules and experiment reports"
+    secret_hash: "scrypt$9qTFATv7oGlV0kTEDvGH1A==$zn3UKomPAM/qa/abFY7ib3mOr15KXSgWmxB7vIPNoFQ="
+  - client_id: pricing-admin
+    roles: [pricing_admin]
+    description: "Rule, override and experiment management"
+    secret_hash: "scrypt$j/8kh/T7wGPAtoep8qvi+w==$Q8frQD4ZsuVJJb+drXU9htU2MGCu6WWJ4Gx1RRelE5Y="
+  - client_id: pricing-admin-2
+    roles: [pricing_admin]
+    description: "Second admin: approves global overrides (two-person rule)"
+    secret_hash: "scrypt$L4dygW9FxQcTyRGUcQ26sw==$LEqjOOHhW+/MM98jCgLXSArUrPtMkpAqWkNMk5wkHn0="
+  - client_id: oncall-ops
+    roles: [ops]
+    description: "Kill switch / overrides, resilience status"
+    secret_hash: "scrypt$3RYRPNzoQRg1HR6852hIcg==$kW2F0mEjgaCw3xlqc1cGxhVv2mVNmyT57slDb5eNbdg="
+  - client_id: privacy-officer
+    roles: [privacy_officer]
+    description: "GDPR access / erasure requests"
+    secret_hash: "scrypt$aYUhXo/ZJlDwigzJc0d23Q==$80HenWNN1q+IQ6QhTSZOfgFThd9OBqXWfK+fwbVdaOM="

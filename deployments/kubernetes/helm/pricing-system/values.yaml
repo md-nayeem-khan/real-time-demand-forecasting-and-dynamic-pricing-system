@@ -37,6 +37,9 @@ secrets:
   existingSecret: pricing-system-secrets
   # keys: KAFKA_SASL_USERNAME KAFKA_SASL_PASSWORD REDIS_PASSWORD DATABASE_URL CLICKHOUSE_PASSWORD
   #       INGESTION_HASH_SALT S3_ACCESS_KEY S3_SECRET_KEY
+  #       RETRAIN_WEBHOOK_TOKEN (optional: GitHub token with repo dispatch rights, model-monitor)
+  #       pricing-api / pricing-engine (#17-#19): JWT_KEYS DATA_ENCRYPTION_KEY COMPLIANCE_AUDIT_HMAC_KEY
+  #       (or SECRETS_BACKEND=vault + the Vault Agent annotations below: secrets never touch etcd)
 
 serviceAccount:
   create: true
@@ -126,4 +129,147 @@ services:
     pdb: { enabled: false }
     terminationGracePeriodSeconds: 20
     service: { type: ClusterIP, port: 8002 }
+    ingress: { enabled: false }
+
+  # gRPC model server + forecast refresher (issue #11). Image: Dockerfile.inference.
+  ml-inference:
+    enabled: true
+    image: { repository: ghcr.io/md-nayeem-khan/pricing-system-inference }
+    command: ["python", "-m", "src.inference.server"]
+    port: 8004                  # metrics (probes + scrape); gRPC is the extra port
+    extraPorts:
+      - { name: grpc, port: 50051 }
+    replicas: 2
+    env:
+      MODEL_REGISTRY_URI: s3://models/demand-forecaster
+      ROLLOUT_STORE: redis      # every replica routes identically, operators change it once
+      INFERENCE_METRICS_PORT: "8004"
+      OMP_NUM_THREADS: "1"
+    resources:
+      requests: { cpu: "1", memory: 512Mi }
+      limits:   { cpu: "2", memory: 1Gi }
+    probes:
+      startup:   { path: /metrics, periodSeconds: 3, failureThreshold: 40 }   # model download + warm-up
+      liveness:  { path: /metrics, periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 3 }
+      readiness: { path: /metrics, periodSeconds: 5,  timeoutSeconds: 2, failureThreshold: 2 }
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 10
+      targetCPUUtilizationPercentage: 60
+      targetMemoryUtilizationPercentage: 85
+      scaleDown: { stabilizationWindowSeconds: 300 }
+    pdb: { minAvailable: 1 }
+    terminationGracePeriodSeconds: 30
+    service: { type: ClusterIP, port: 8004 }
+    ingress: { enabled: false }
+
+  # Online accuracy, drift, retraining triggers (issue #12). Same image, never runs a model.
+  model-monitor:
+    enabled: true
+    image: { repository: ghcr.io/md-nayeem-khan/pricing-system-inference }
+    command: ["python", "-m", "src.monitoring.service"]
+    port: 8005
+    replicas: 1                 # singleton: the retrain cooldown is shared, but metrics would double
+    env:
+      MODEL_REGISTRY_URI: s3://models/demand-forecaster
+      MODEL_MONITOR_PORT: "8005"
+      # e.g. https://api.github.com/repos/<owner>/<repo>/dispatches; empty => dry run (logged only)
+      RETRAIN_WEBHOOK_URL: ""
+      RETRAIN_COOLDOWN_HOURS: "24"
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits:   { cpu: 500m, memory: 512Mi }
+    probes:
+      startup:   { path: /metrics, periodSeconds: 3, failureThreshold: 30 }
+      liveness:  { path: /metrics, periodSeconds: 20, timeoutSeconds: 3, failureThreshold: 3 }
+      readiness: { path: /metrics, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 2 }
+    hpa: { enabled: false }
+    pdb: { enabled: false }
+    terminationGracePeriodSeconds: 20
+    service: { type: ClusterIP, port: 8005 }
+    ingress: { enabled: false }
+
+  # Pricing REST API (issues #13-#20): in-process engine, OAuth2/JWT, RBAC, rate limits.
+  pricing-api:
+    enabled: true
+    command: ["uvicorn", "src.api.app:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log",
+              "--proxy-headers", "--forwarded-allow-ips", "*"]   # pods are reachable only via the ingress (NetworkPolicy)
+    port: 8000
+    replicas: 3
+    env:
+      API_PORT: "8000"
+      AUTH_CLIENTS_FILE: /vault/secrets/api_clients.yaml
+      API_CORS_ORIGINS: https://app.example.com
+      SECRETS_BACKEND: vault
+      VAULT_ADDR: https://vault.security.svc:8200
+      VAULT_CA_FILE: /vault/tls/ca.crt
+    # Vault Agent injector: renders the client registry file and authenticates the pod with the
+    # Kubernetes auth method (no static VAULT_TOKEN anywhere). Remove if using External Secrets.
+    podAnnotations:
+      vault.hashicorp.com/agent-inject: "true"
+      vault.hashicorp.com/role: pricing-app
+      vault.hashicorp.com/agent-inject-secret-api_clients.yaml: secret/data/pricing-system-clients
+      vault.hashicorp.com/agent-inject-template-api_clients.yaml: |
+        {{- with secret "secret/data/pricing-system-clients" -}}{{ .Data.data.clients_yaml }}{{- end }}
+    resources:
+      requests: { cpu: 500m, memory: 384Mi }
+      limits:   { cpu: "2",  memory: 768Mi }
+    # readiness: rules loaded (DB or defaults file); every other dependency degrades gracefully
+    probes:
+      startup:   { path: /health, periodSeconds: 3, failureThreshold: 30 }
+      liveness:  { path: /health, periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 3 }
+      readiness: { path: /ready,  periodSeconds: 5,  timeoutSeconds: 2, failureThreshold: 2 }
+    hpa:
+      enabled: true
+      minReplicas: 3
+      maxReplicas: 40           # 5K prices/s at ~250/s per pod incl. headroom
+      targetCPUUtilizationPercentage: 55
+      targetMemoryUtilizationPercentage: 80
+      scaleDown: { stabilizationWindowSeconds: 300 }
+    pdb: { minAvailable: 2 }
+    terminationGracePeriodSeconds: 30   # drain requests + flush the audit buffer to Kafka
+    service: { type: ClusterIP, port: 80 }
+    ingress:
+      enabled: true
+      className: nginx
+      annotations:
+        cert-manager.io/cluster-issuer: letsencrypt-prod
+        nginx.ingress.kubernetes.io/ssl-redirect: "true"
+        nginx.ingress.kubernetes.io/proxy-body-size: 256k
+        nginx.ingress.kubernetes.io/limit-rps: "100"        # coarse per-IP edge limit (exact limits in the API)
+        nginx.ingress.kubernetes.io/server-snippet: |
+          ssl_protocols TLSv1.3;
+          location = /metrics { return 404; }
+          location = /ready { return 404; }
+      hosts:
+        - { host: api.pricing.example.com, path: /api }
+        - { host: api.pricing.example.com, path: /docs }
+        - { host: api.pricing.example.com, path: /openapi.json }
+      tls:
+        - { secretName: pricing-api-tls, hosts: [api.pricing.example.com] }
+
+  # Pricing engine over gRPC for internal callers (dispatch, booking). Same image.
+  pricing-engine:
+    enabled: false              # the API runs the engine in-process; enable for internal gRPC callers
+    command: ["python", "-m", "src.pricing.server"]
+    port: 8010                  # metrics
+    extraPorts:
+      - { name: grpc, port: 50052 }
+    replicas: 2
+    env:
+      PRICING_GRPC_PORT: "50052"
+      TLS_CERT_FILE: /vault/tls/tls.crt    # mTLS-capable cert from cert-manager / Vault PKI
+      TLS_KEY_FILE: /vault/tls/tls.key
+    resources:
+      requests: { cpu: 500m, memory: 256Mi }
+      limits:   { cpu: "1",  memory: 512Mi }
+    probes:
+      startup:   { path: /metrics, periodSeconds: 3, failureThreshold: 30 }
+      liveness:  { path: /metrics, periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 3 }
+      readiness: { path: /metrics, periodSeconds: 5,  timeoutSeconds: 2, failureThreshold: 2 }
+    hpa: { enabled: true, minReplicas: 2, maxReplicas: 10, targetCPUUtilizationPercentage: 60, targetMemoryUtilizationPercentage: 85, scaleDown: { stabilizationWindowSeconds: 300 } }
+    pdb: { minAvailable: 1 }
+    terminationGracePeriodSeconds: 20
+    service: { type: ClusterIP, port: 8010 }
     ingress: { enabled: false }

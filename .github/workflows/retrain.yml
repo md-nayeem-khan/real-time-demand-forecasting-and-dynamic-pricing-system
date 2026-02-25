@@ -1,0 +1,66 @@
+name: Retrain demand model
+
+# Started by the model monitor (src/monitoring/retrain.py) through the repository_dispatch API
+# when the champion's online accuracy or drift stays out of bounds, or by hand.
+# Train -> validation gates (issue #9) -> publish an immutable version. It does NOT route traffic:
+# an operator starts the canary (`python -m src.inference.admin start-canary <version>`), and the
+# rollout controller promotes or rolls back on live metrics (issue #11).
+on:
+  repository_dispatch:
+    types: [retrain]
+  workflow_dispatch:
+    inputs:
+      reason: { description: "Why retrain", default: manual, required: false }
+
+permissions:
+  contents: read
+
+concurrency:
+  group: retrain
+  cancel-in-progress: false     # never kill a half-finished training run
+
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      REASON: ${{ github.event.client_payload.reason || inputs.reason }}
+      FROM_VERSION: ${{ github.event.client_payload.model_version || 'n/a' }}
+      # Repository variables: TRAIN_SOURCE=clickhouse in production (synthetic otherwise),
+      # MODEL_REGISTRY_URI=s3://models/demand-forecaster to publish.
+      TRAIN_SOURCE: ${{ vars.TRAIN_SOURCE || 'synthetic' }}
+      MODEL_REGISTRY_URI: ${{ vars.MODEL_REGISTRY_URI }}
+      CLICKHOUSE_HOST: ${{ vars.CLICKHOUSE_HOST }}
+      CLICKHOUSE_PASSWORD: ${{ secrets.CLICKHOUSE_PASSWORD }}
+      S3_ENDPOINT_URL: ${{ vars.S3_ENDPOINT_URL }}
+      S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+      S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip, cache-dependency-path: requirements*.txt }
+      - run: pip install -r requirements.txt -r requirements-ml.txt
+      - name: Record the trigger
+        env:
+          DETAIL: ${{ toJson(github.event.client_payload.detail) }}  # env, never inlined in the script
+        run: |
+          echo "### Retrain: ${REASON:-manual} (champion ${FROM_VERSION})" >> "$GITHUB_STEP_SUMMARY"
+          printf '```json\n%s\n```\n' "$DETAIL" >> "$GITHUB_STEP_SUMMARY"
+      - name: Train
+        run: python -m src.ml.pipeline --source "$TRAIN_SOURCE" --no-register
+      - name: Validation gates (fails the job if the candidate is not good enough)
+        run: python -m src.ml.validation.run --no-cv
+      - name: Publish model version
+        if: env.MODEL_REGISTRY_URI != ''
+        run: |
+          VERSION="r${{ github.run_number }}"
+          python -m src.inference.publish --version "$VERSION" --registry "$MODEL_REGISTRY_URI"
+          echo "Published **$VERSION**. Start the canary with: \`python -m src.inference.admin start-canary $VERSION --reason \"$REASON\"\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the candidate as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: retrained-model-${{ github.run_number }}
+          path: |
+            artifacts/training/models
+            artifacts/training/*.json
+          retention-days: 30

@@ -1,0 +1,10 @@
+# Inference image (Dockerfile.inference): the gRPC model server (issue #11) and the model monitor
+# (issue #12). Serving runs ONNX Runtime; XGBoost is here only for native TreeSHAP explanations,
+# pandas only for the shared feature-assembly code. No training stack (see requirements-ml.txt).
+-r requirements.txt
+grpcio>=1.66
+protobuf>=5.27
+onnxruntime>=1.19
+xgboost>=2.1
+pandas>=2.2
+boto3>=1.34          # s3:// model registry (MinIO locally)

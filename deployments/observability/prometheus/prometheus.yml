@@ -20,8 +20,14 @@ scrape_configs:
     static_configs: [{ targets: ["ingestion-api:8001"] }]
   - job_name: feature-quality-monitor
     static_configs: [{ targets: ["feature-quality-monitor:8002"] }]
-  # pricing-api / ml-inference jobs are added with issues #11/#16 (their metrics are already
-  # defined in src/common/metrics.py, so dashboards and alert rules work the moment they appear).
+  - job_name: ml-inference
+    static_configs: [{ targets: ["ml-inference:8004"] }]
+  - job_name: model-monitor
+    static_configs: [{ targets: ["model-monitor:8005"] }]
+  - job_name: pricing-api
+    static_configs: [{ targets: ["pricing-api:8000"] }]
+  - job_name: pricing-engine
+    static_configs: [{ targets: ["pricing-engine:8010"] }]
 
   # ---- data plane ------------------------------------------------------------------
   - job_name: redpanda

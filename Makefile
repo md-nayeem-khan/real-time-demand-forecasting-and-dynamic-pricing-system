@@ -3,7 +3,8 @@
 COMPOSE ?= docker compose
 PY      ?= python
 
-.PHONY: help up-core up-streaming up-features up-apps up-connect up-flink up-ml up-observability up-logging connectors pitr-drill \
+.PHONY: help up-core up-streaming up-features up-apps up-connect up-flink up-ml up-inference up-observability up-logging connectors pitr-drill \
+        up-pricing up-gateway up-security certs \
         up-all down clean topics migrate seed test test-unit test-slow test-integration lint fmt helm-lint config
 
 help:            ## list targets
@@ -26,6 +27,18 @@ up-flink:        ## Flink cluster + feature job
 	$(COMPOSE) --profile flink up -d --build
 up-ml:           ## MLflow
 	$(COMPOSE) --profile ml up -d --build
+up-inference:    ## gRPC inference server + refresher, model monitor (needs a published model)
+	@test -f artifacts/models/v1/manifest.json || $(PY) -m src.inference.publish --version v1
+	$(COMPOSE) --profile inference up -d --build
+up-pricing:      ## pricing REST API (:8000) + pricing gRPC engine (needs up-core; degraded without features/inference)
+	$(COMPOSE) --profile pricing up -d --build
+certs:           ## local CA + leaf certs for the gateway / gRPC mTLS (deployments/docker/certs, git-ignored)
+	$(PY) -m scripts.gen_certs
+up-gateway:      ## NGINX TLS 1.3 gateway in front of the pricing API (:8443)
+	@test -f deployments/docker/certs/ca.crt || $(PY) -m scripts.gen_certs
+	$(COMPOSE) --profile pricing --profile gateway up -d --build
+up-security:     ## dev-mode Vault (:8200) + bootstrap (KV secrets, transit key, AppRole)
+	$(COMPOSE) --profile security up -d
 up-observability: ## prometheus, alertmanager, grafana, otel, jaeger
 	$(COMPOSE) --profile observability up -d
 up-logging:      ## ELK

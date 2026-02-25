@@ -210,7 +210,8 @@ __marimo__/
 mlruns/
 mlartifacts/
 artifacts/
-data/
+/data/
 *.onnx
 .pytest_cache/
 .ruff_cache/
+deployments/docker/certs/

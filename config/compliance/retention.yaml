@@ -1,0 +1,25 @@
+# Data retention policy (issue #19). Asserted against the actual TTLs by
+# tests/unit/test_compliance.py, so the policy and the storage configuration cannot drift.
+#
+#   hot   personal / pseudonymous data, kept only as long as operations need it
+#   cold  anonymous or aggregated data for analytics, audits and regulators
+#
+# Defaults come from Settings: PRIVACY_HOT_RETENTION_DAYS (7), PRIVACY_COLD_RETENTION_DAYS (730).
+
+hot_days: 7
+cold_days: 730
+
+stores:
+  clickhouse.events_raw.user_hash:        { class: pseudonymous, days: 7,   mechanism: column TTL (006) }
+  clickhouse.events_raw.metadata:         { class: may_contain_personal, days: 7, mechanism: column TTL (006) }
+  clickhouse.events_raw:                  { class: anonymous_after_7d, days: 90, mechanism: table TTL (001) }
+  clickhouse.supply_events_raw.driver_hash: { class: pseudonymous, days: 7, mechanism: column TTL (006) }
+  clickhouse.user_segments:               { class: pseudonymous, days: 730, mechanism: table TTL (006); GDPR erasure }
+  clickhouse.demand_hourly:               { class: aggregate, days: 730, mechanism: table TTL (002) }
+  clickhouse.pricing_decisions:           { class: non_personal, days: 730, mechanism: table TTL (003) }
+  clickhouse.model_performance:           { class: non_personal, days: 730, mechanism: table TTL (004) }
+  postgres.privacy_requests:              { class: pseudonymous, days: 730, mechanism: contact erased on completion; rows kept as proof of compliance }
+  postgres.compliance_audit_log:          { class: pseudonymous, days: 730, mechanism: append-only; archived to MinIO (SSE) before pruning }
+  redis.quote / decision / price keys:    { class: non_personal, days: 0, mechanism: key TTL <= 15 min }
+  redis.exp_evt dedup keys:               { class: non_personal, days: 7, mechanism: key TTL }
+  kafka.user-events:                      { class: pseudonymous, days: 7, mechanism: topic retention.ms }

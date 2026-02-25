@@ -1,0 +1,28 @@
+# Fallback pricing rules (issue #20 degradation policy: database -> last_known_good_rules).
+#
+# Used ONLY when a pod has never managed to load rules from PostgreSQL (cold start during a
+# database outage), or for a (region, product) with no rule at all. Conservative on purpose:
+# a narrow multiplier band and no discounts, so pricing on this file can never surprise anyone.
+# The live rules are managed through the admin API (POST /api/v1/admin/rules).
+
+default:
+  base_price: 6.00
+  currency: USD
+  min_multiplier: 1.0
+  max_multiplier: 2.0
+  rounding_increment: 0.25
+  params:
+    curve: sigmoid
+    k: 3.0
+    d0: 1.0
+    # Synthetic dev data: ~8 bookings per minute per available driver is "balanced".
+    supply_target_ratio: 8.0
+
+# Per-region base prices (same tiers as scripts/seed_dev_data.py).
+regions:
+  sg-central:  { base_price: 8.50, currency: SGD }
+  sg-east:     { base_price: 6.00, currency: SGD }
+  kl-central:  { base_price: 8.50, currency: MYR }
+  jkt-south:   { base_price: 6.00, currency: IDR }
+  bkk-central: { base_price: 6.00, currency: THB }
+  dhk-gulshan: { base_price: 3.50, currency: BDT, regulatory_cap: 1.5 }

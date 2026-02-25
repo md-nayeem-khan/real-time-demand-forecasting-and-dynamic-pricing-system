@@ -2,22 +2,216 @@
   "type": "record",
   "name": "PricingDecision",
   "namespace": "com.pricing.events",
-  "doc": "Audit record for every served price (cache hits included). Produced by the pricing API (issue #13+), consumed by ClickHouse.",
+  "doc": "Audit record for every served price (cache hits included). Produced by the pricing API (issue #13), consumed by ClickHouse. Fields after 'degraded' were added for explain (issue #14); all optional, so the change is BACKWARD compatible.",
   "fields": [
-    {"name": "request_id", "type": "string"},
-    {"name": "quote_id", "type": "string"},
-    {"name": "region_id", "type": "string"},
-    {"name": "product_type", "type": "string"},
-    {"name": "decided_at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
-    {"name": "base_price", "type": "double"},
-    {"name": "surge_multiplier", "type": "double"},
-    {"name": "final_price", "type": "double"},
-    {"name": "demand_score", "type": ["null", "double"], "default": null},
-    {"name": "confidence", "type": ["null", "double"], "default": null},
-    {"name": "factors", "type": {"type": "map", "values": "double"}, "default": {}},
-    {"name": "model_version", "type": ["null", "string"], "default": null},
-    {"name": "feature_snapshot_ref", "type": ["null", "string"], "default": null},
-    {"name": "cached", "type": "boolean", "default": false},
-    {"name": "degraded", "type": "boolean", "default": false}
+    {
+      "name": "request_id",
+      "type": "string"
+    },
+    {
+      "name": "quote_id",
+      "type": "string"
+    },
+    {
+      "name": "region_id",
+      "type": "string"
+    },
+    {
+      "name": "product_type",
+      "type": "string"
+    },
+    {
+      "name": "decided_at",
+      "type": {
+        "type": "long",
+        "logicalType": "timestamp-millis"
+      }
+    },
+    {
+      "name": "base_price",
+      "type": "double"
+    },
+    {
+      "name": "surge_multiplier",
+      "type": "double"
+    },
+    {
+      "name": "final_price",
+      "type": "double"
+    },
+    {
+      "name": "demand_score",
+      "type": [
+        "null",
+        "double"
+      ],
+      "default": null
+    },
+    {
+      "name": "confidence",
+      "type": [
+        "null",
+        "double"
+      ],
+      "default": null
+    },
+    {
+      "name": "factors",
+      "type": {
+        "type": "map",
+        "values": "double"
+      },
+      "default": {}
+    },
+    {
+      "name": "model_version",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null
+    },
+    {
+      "name": "feature_snapshot_ref",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null
+    },
+    {
+      "name": "cached",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "name": "degraded",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "name": "raw_multiplier",
+      "type": [
+        "null",
+        "double"
+      ],
+      "default": null
+    },
+    {
+      "name": "currency",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null
+    },
+    {
+      "name": "forecast_tier",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null
+    },
+    {
+      "name": "horizon_minutes",
+      "type": [
+        "null",
+        "int"
+      ],
+      "default": null
+    },
+    {
+      "name": "contributions",
+      "type": {
+        "type": "map",
+        "values": "double"
+      },
+      "default": {}
+    },
+    {
+      "name": "constraints_applied",
+      "type": {
+        "type": "array",
+        "items": "string"
+      },
+      "default": []
+    },
+    {
+      "name": "degraded_reasons",
+      "type": {
+        "type": "array",
+        "items": "string"
+      },
+      "default": []
+    },
+    {
+      "name": "rule_id",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null
+    },
+    {
+      "name": "rule_version",
+      "type": [
+        "null",
+        "int"
+      ],
+      "default": null
+    },
+    {
+      "name": "experiment_id",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null
+    },
+    {
+      "name": "variant",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null
+    },
+    {
+      "name": "override_id",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null
+    },
+    {
+      "name": "valid_until",
+      "type": [
+        "null",
+        {
+          "type": "long",
+          "logicalType": "timestamp-millis"
+        }
+      ],
+      "default": null
+    },
+    {
+      "name": "explanation",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null
+    },
+    {
+      "name": "shap_json",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "JSON list of top SHAP contributions behind the forecast"
+    }
   ]
 }

@@ -28,6 +28,9 @@ spec:
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ $svc.port | quote }}
         prometheus.io/path: /metrics
+        {{- with $svc.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "pricing.serviceAccountName" $ }}
       automountServiceAccountToken: false
@@ -51,11 +54,18 @@ spec:
       {{- end }}
       containers:
         - name: {{ $name }}
+          {{- if $svc.image }}
+          image: {{ printf "%s:%s" $svc.image.repository (default $.Chart.AppVersion $.Values.image.tag) }}
+          {{- else }}
           image: {{ include "pricing.image" $ }}
+          {{- end }}
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           command: {{- toYaml $svc.command | nindent 12 }}
           ports:
             - { name: http, containerPort: {{ $svc.port }}, protocol: TCP }
+            {{- range $svc.extraPorts }}
+            - { name: {{ .name }}, containerPort: {{ .port }}, protocol: TCP }
+            {{- end }}
           env:
             - { name: SERVICE_NAME, value: {{ $name | quote }} }
             - name: POD_NAME

@@ -5,11 +5,15 @@
 #   streaming      3-node Redpanda (Kafka API + Schema Registry) + topic bootstrap
 #   features       6-node Redis Cluster (online feature store)
 #   apps           ingestion API, feature-quality monitor
+#   inference      gRPC ML inference server + forecast refresher, model monitor (needs core + features)
 #   connect        Kafka Connect -> ClickHouse sink
 #   flink          Flink jobmanager/taskmanager + the feature job
 #   ml             MLflow tracking server / model registry
 #   observability  prometheus, alertmanager, grafana, otel-collector, jaeger, exporters
 #   logging        elasticsearch, logstash, kibana, filebeat
+#   pricing        pricing REST API (:8000, Swagger at /docs) + pricing gRPC engine (needs core)
+#   gateway        NGINX TLS 1.3 gateway in front of the pricing API (:8443; run scripts.gen_certs first)
+#   security       dev-mode Vault (:8200) + bootstrap (KV secrets, transit key, AppRole)
 #
 #   docker compose --profile core --profile streaming up -d      (see the Makefile)
 name: pricing-system
@@ -227,6 +231,9 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
       MINIO_PROMETHEUS_AUTH_TYPE: public
+      # SSE-S3 (issue #18): MinIO's built-in KMS key encrypts every object at rest (AES-256-GCM).
+      # DEV key below; production uses MinIO KES backed by Vault / cloud KMS (key-management.md).
+      MINIO_KMS_SECRET_KEY: ${MINIO_KMS_SECRET_KEY:-minio-dev-kms:pzCyhbb7GUrQVur6VLkw77Ym5Rn8CghkrJ7Q0Zw3n2Q=}
     volumes: ["minio_data:/data"]
     ports: ["9000:9000", "9001:9001"]
     mem_limit: 256m
@@ -415,6 +422,52 @@ services:
       - ../../artifacts/training:/app/artifacts/training:ro
     ports: ["8002:8002"]
     mem_limit: 256m
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ============================================================== inference
+  # Model versions come from ../../artifacts/models (publish one with
+  # `python -m src.inference.publish --version v1`); rollout state lives in Redis so every
+  # replica routes identically.
+  ml-inference:
+    build: { context: ../.., dockerfile: deployments/docker/Dockerfile.inference }
+    image: pricing-system/inference:local
+    profiles: [inference]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: ml-inference
+      MODEL_REGISTRY_URI: /app/artifacts/models
+      ROLLOUT_STORE: redis
+      INITIAL_CHAMPION: ${INITIAL_CHAMPION:-v1}
+      REDIS_CLUSTER_REMAP_LOCALHOST: "false"
+    volumes: ["../../artifacts/models:/app/artifacts/models:ro"]
+    ports: ["50051:50051", "8004:8004"]
+    mem_limit: 768m
+    restart: unless-stopped
+    logging: *default-logging
+
+  model-monitor:
+    image: pricing-system/inference:local
+    profiles: [inference]
+    command: ["python", "-m", "src.monitoring.service"]
+    depends_on: [ml-inference]  # same image: built once by ml-inference
+    environment:
+      <<: *app-env
+      SERVICE_NAME: model-monitor
+      MODEL_REGISTRY_URI: /app/artifacts/models
+      REDIS_CLUSTER_REMAP_LOCALHOST: "false"
+      # Unset => retraining requests are logged + counted only (outcome="dry_run").
+      RETRAIN_WEBHOOK_URL: ${RETRAIN_WEBHOOK_URL:-}
+      RETRAIN_WEBHOOK_TOKEN: ${RETRAIN_WEBHOOK_TOKEN:-}
+    volumes: ["../../artifacts/models:/app/artifacts/models:ro"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8005/metrics', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+    ports: ["8005:8005"]
+    mem_limit: 384m
     restart: unless-stopped
     logging: *default-logging
 
@@ -697,6 +750,111 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     mem_limit: 192m
     depends_on: [logstash]
+    logging: *default-logging
+
+
+  # ================================================================ pricing
+  # Pricing API (issues #13-#20). Runs with SECRETS_BACKEND=env by default; to read secrets from
+  # the dev Vault start the `security` profile and set SECRETS_BACKEND=vault + VAULT_ROLE_ID /
+  # VAULT_SECRET_ID printed by vault-init.
+  pricing-api:
+    image: pricing-system/api:local
+    build: { context: ../.., dockerfile: deployments/docker/Dockerfile.api }
+    profiles: [pricing]
+    # proxy headers trusted from any peer: only the gateway / other containers reach this port
+    # in the Compose network (in Kubernetes the NetworkPolicy enforces the same)
+    command: ["uvicorn", "src.api.app:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: pricing-api
+      REDIS_CLUSTER_REMAP_LOCALHOST: "false"
+      SECRETS_BACKEND: ${SECRETS_BACKEND:-env}
+      VAULT_ADDR: http://vault:8200
+      VAULT_ROLE_ID: ${VAULT_ROLE_ID:-}
+      VAULT_SECRET_ID: ${VAULT_SECRET_ID:-}
+      API_CORS_ORIGINS: ${API_CORS_ORIGINS:-http://localhost:3000,https://api.localhost:8443}
+    ports: ["8000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+    mem_limit: 384m
+    restart: unless-stopped
+    logging: *default-logging
+
+  pricing-engine:
+    image: pricing-system/api:local
+    profiles: [pricing]
+    command: ["python", "-m", "src.pricing.server"]
+    depends_on: [pricing-api]  # same image: built once by pricing-api
+    environment:
+      <<: *app-env
+      SERVICE_NAME: pricing-engine
+      REDIS_CLUSTER_REMAP_LOCALHOST: "false"
+    ports: ["50052:50052"]
+    healthcheck:  # the image default probes the ingestion port; this process serves metrics on API_PORT+10
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8010/metrics', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 4
+      start_period: 20s
+    mem_limit: 256m
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ================================================================ gateway
+  # TLS-terminating API gateway (local stand-in for the cloud load balancer / API gateway):
+  # TLS 1.3 only, HSTS, edge rate limit + body-size cap, request ids, /metrics not exposed.
+  gateway:
+    image: nginx:1.27-alpine
+    profiles: [gateway]
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro      # python -m scripts.gen_certs
+    ports: ["8443:8443", "8080:8080"]
+    depends_on: [pricing-api]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz | grep -q ok || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    mem_limit: 64m
+    restart: unless-stopped
+    logging: *default-logging
+
+  # =============================================================== security
+  # DEV-MODE Vault: in-memory, auto-unsealed, root token. A local stand-in for the production
+  # HA Vault (docs/security/key-management.md) -- never use dev mode for real secrets.
+  vault:
+    image: hashicorp/vault:1.17
+    profiles: [security]
+    cap_add: [IPC_LOCK]
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_DEV_ROOT_TOKEN:-dev-root-token}
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    ports: ["8200:8200"]
+    healthcheck:
+      test: ["CMD-SHELL", "VAULT_ADDR=http://127.0.0.1:8200 vault status >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 256m
+    logging: *default-logging
+
+  vault-init:
+    image: pricing-system/api:local
+    profiles: [security]
+    command: ["python", "-m", "scripts.vault_bootstrap"]
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: ${VAULT_DEV_ROOT_TOKEN:-dev-root-token}
+      # set to enable dynamic PostgreSQL credentials (needs the core profile):
+      VAULT_PG_CONNECTION_URL: ${VAULT_PG_CONNECTION_URL:-}
+    depends_on:
+      vault: { condition: service_healthy }
+    restart: "no"
     logging: *default-logging
 
 volumes:

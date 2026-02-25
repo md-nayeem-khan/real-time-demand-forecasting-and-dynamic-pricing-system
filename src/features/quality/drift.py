@@ -51,14 +51,21 @@ def psi(ref: FeatureReference, current_values) -> float:
     v = np.asarray([x for x in current_values if x is not None and np.isfinite(x)], dtype="float64")
     if v.size == 0:
         return 0.0
-    cur = (
-        np.bincount(
-            np.searchsorted(np.asarray(ref.edges), v, side="right"), minlength=len(ref.proportions)
-        )
-        / v.size
+    counts = np.bincount(
+        np.searchsorted(np.asarray(ref.edges), v, side="right"), minlength=len(ref.proportions)
     )
+    return psi_from_counts(ref, counts)
+
+
+def psi_from_counts(ref: FeatureReference, counts) -> float:
+    """PSI from per-bin counts already bucketed on ``ref.edges`` (rolling-window monitors keep
+    counts, not raw values)."""
+    counts = np.asarray(counts, dtype="float64")
+    total = counts.sum()
+    if total == 0:
+        return 0.0
     r = np.clip(np.asarray(ref.proportions), EPS, None)
-    c = np.clip(cur, EPS, None)
+    c = np.clip(counts / total, EPS, None)
     return float(np.sum((c - r) * np.log(c / r)))
 
 

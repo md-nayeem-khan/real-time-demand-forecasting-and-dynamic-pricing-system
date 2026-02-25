@@ -1,0 +1,74 @@
+# Resilience policy per external dependency (issue #20). Loaded by src/resilience/policies.py.
+#
+# Every dependency gets:  timeout -> circuit breaker -> (optional) retry with backoff + jitter.
+#   timeout_ms        hard per-call budget; a call over it is cancelled and counts as a failure
+#   breaker           failure_rate_threshold over the last window_size calls (>= min_calls) opens it;
+#                     open_seconds of fail-fast, then half_open_max_calls probes decide
+#   retry             only for idempotent reads, only for transient errors, never past deadline_ms
+#
+# Budgets come from the 50 ms P99 API SLO (docs/failure-scenarios.md): the parallel forecast /
+# feature / rules reads get <= 10 ms each, leaving the rest for the fallback ladder.
+# Retries on the request path are deliberately tiny (1 retry, 2-5 ms): a retry that cannot finish
+# inside the budget is worse than going straight to the fallback tier.
+
+dependencies:
+  forecast_store:            # Redis: forecast:{region}:{product}:{h}  (pre-computed forecasts)
+    timeout_ms: 10
+    breaker: { failure_rate_threshold: 0.5, window_size: 20, min_calls: 10, open_seconds: 5, half_open_max_calls: 3, slow_call_ms: 25 }
+    retry:   { max_attempts: 2, base_delay_ms: 2, max_delay_ms: 5, jitter: full, deadline_ms: 15 }
+
+  feature_store:             # Redis Cluster: supply features for the supply factor
+    timeout_ms: 10
+    breaker: { failure_rate_threshold: 0.5, window_size: 20, min_calls: 10, open_seconds: 5, half_open_max_calls: 3, slow_call_ms: 25 }
+    retry:   { max_attempts: 2, base_delay_ms: 2, max_delay_ms: 5, jitter: full, deadline_ms: 15 }
+
+  ml_inference:              # gRPC inference service (forecast refresher + on-demand forecasts)
+    timeout_ms: 50
+    breaker: { failure_rate_threshold: 0.5, window_size: 50, min_calls: 20, open_seconds: 10, half_open_max_calls: 5, slow_call_ms: 50 }
+    retry:   { max_attempts: 2, base_delay_ms: 5, max_delay_ms: 20, jitter: full, deadline_ms: 80 }
+
+  database:                  # PostgreSQL via PgBouncer: rules / experiments (cached in-pod)
+    timeout_ms: 500
+    breaker: { failure_rate_threshold: 0.5, window_size: 10, min_calls: 5, open_seconds: 15, half_open_max_calls: 2 }
+    retry:   { max_attempts: 3, base_delay_ms: 50, max_delay_ms: 500, jitter: full, deadline_ms: 1500 }
+
+  cache:                     # Redis standalone: L2 price cache, quotes, rate limits
+    timeout_ms: 10
+    breaker: { failure_rate_threshold: 0.5, window_size: 20, min_calls: 10, open_seconds: 5, half_open_max_calls: 3 }
+    retry:   null            # a cache miss is cheap; never retry a cache
+
+  audit_log:                 # Kafka producer for pricing-decisions (async, never on the response path)
+    timeout_ms: 1000
+    breaker: { failure_rate_threshold: 0.5, window_size: 50, min_calls: 20, open_seconds: 10, half_open_max_calls: 5 }
+    retry:   null            # the producer already retries internally (idempotent producer)
+
+  clickhouse:                # explain / regulatory queries (not on the pricing hot path)
+    timeout_ms: 2000
+    breaker: { failure_rate_threshold: 0.5, window_size: 10, min_calls: 5, open_seconds: 20, half_open_max_calls: 2 }
+    retry:   { max_attempts: 2, base_delay_ms: 100, max_delay_ms: 400, jitter: full, deadline_ms: 3000 }
+
+# Graceful degradation policy: what the pricing API does when a dependency is unavailable.
+# Documented in docs/resilience.md; asserted by tests/unit/test_resilience_policies.py.
+degradation:
+  forecast_store:
+    ladder: [fresh_forecast, last_known_good, historical_average, static_base_price]
+    last_known_good_max_age_seconds: 600     # docs/trade-offs.md #10: up to 10 min old
+    response: { status: 200, degraded: true }
+  feature_store:
+    behaviour: supply_factor_neutral          # supply factor = 0: never surge on missing supply data
+    response: { status: 200, degraded: true }
+  database:
+    behaviour: last_known_good_rules           # in-pod rule cache keeps serving; refresh retried
+    fallback_rules: config/pricing/default_rules.yaml
+    response: { status: 200, degraded: true }
+  cache:
+    behaviour: compute_uncached                # L1 still works; rate limiting falls back pod-local
+    response: { status: 200, degraded: false }
+  audit_log:
+    behaviour: buffer_then_drop_oldest         # bounded in-memory buffer; drops counted + alerted
+    response: { status: 200, degraded: false }
+  ml_inference:
+    behaviour: keep_previous_forecast          # forecasts TTL 180s = 3 missed refresh cycles
+    response: { status: 200, degraded: false }
+  all_tiers_exhausted:
+    response: { status: 503, code: PRICING_UNAVAILABLE }

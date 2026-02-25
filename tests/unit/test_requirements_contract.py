@@ -27,8 +27,20 @@ ENTRYPOINTS = [
     "scripts.clickhouse_migrate",
     "scripts.seed_dev_data",
     "scripts.register_connectors",
+    "src.api.app",  # pricing API (#13-#20)
+    "src.pricing.server",  # pricing gRPC engine
+    "scripts.gen_certs",
+    "scripts.vault_bootstrap",
 ]
-IMPORT_TO_DIST = {"yaml": "pyyaml", "dateutil": "python-dateutil", "jwt": "pyjwt"}
+# Entrypoints of the inference image (Dockerfile.inference: requirements.txt + -inference.txt).
+INFERENCE_ENTRYPOINTS = ["src.inference.server", "src.monitoring.service"]
+IMPORT_TO_DIST = {
+    "grpc": "grpcio",
+    "google": "protobuf",
+    "yaml": "pyyaml",
+    "dateutil": "python-dateutil",
+    "jwt": "pyjwt",
+}
 FIRST_PARTY = {"src", "scripts", "tests", "feature_repo"}
 
 
@@ -36,9 +48,12 @@ def _norm(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _declared() -> set[str]:
+def _declared(*files: str) -> set[str]:
     out = set()
-    for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines():
+    lines = []
+    for name in files or ("requirements.txt",):
+        lines += (ROOT / name).read_text(encoding="utf-8").splitlines()
+    for line in lines:
         line = line.split("#")[0].strip()
         if line and not line.startswith("-"):
             out.add(_norm(re.split(r"[<>=!~\[; ]", line, maxsplit=1)[0]))
@@ -66,11 +81,11 @@ def _imported_modules(path: Path) -> set[str]:
     return mods
 
 
-def _closure() -> tuple[dict[str, set[str]], set[str]]:
+def _closure(entrypoints: list[str] | None = None) -> tuple[dict[str, set[str]], set[str]]:
     """third-party top-level module -> the first-party files that import it; plus modules visited."""
     third: dict[str, set[str]] = {}
     seen: set[str] = set()
-    todo = list(ENTRYPOINTS)
+    todo = list(entrypoints or ENTRYPOINTS)
     while todo:
         mod = todo.pop()
         if mod in seen:
@@ -102,6 +117,20 @@ def test_service_import_closure_is_covered_by_requirements_txt():
     ), f"reachable from a service entrypoint but not in requirements.txt: {missing}"
 
 
+def test_fastapi_form_endpoints_have_python_multipart():
+    """FastAPI imports python-multipart lazily, at route registration: the import graph cannot
+    see it, and a missing package only shows up as a crash when the app module loads."""
+    _, seen = _closure()
+    users = [
+        m
+        for m in sorted(seen)
+        if (f := _module_file(m)) is not None
+        and re.search(r"\b(Form|File|UploadFile)\(", f.read_text(encoding="utf-8"))
+    ]
+    if users:
+        assert "python-multipart" in _declared(), f"{users} use Form/File but python-multipart is missing"
+
+
 def test_closure_actually_reaches_the_modules_that_matter():
     """Guards the guard: if the walker silently stopped following edges the test above is vacuous."""
     _, seen = _closure()
@@ -114,3 +143,24 @@ def test_service_image_does_not_reach_pandas_or_ml_libraries():
     third, _ = _closure()
     heavy = {"pandas", "xgboost", "sklearn", "mlflow", "prophet", "onnx", "optuna", "scipy"}
     assert not heavy & set(third), {m: third[m] for m in heavy & set(third)}
+
+
+def test_inference_image_import_closure_is_covered():
+    declared = _declared("requirements.txt", "requirements-inference.txt")
+    third, seen = _closure(INFERENCE_ENTRYPOINTS)
+    assert {"src.monitoring.model_monitor", "src.inference.engine"} <= seen
+    missing = {
+        mod: sorted(files)
+        for mod, files in third.items()
+        if not any(
+            r == (d := _norm(IMPORT_TO_DIST.get(mod, mod))) or r.startswith(d + "-")
+            for r in declared
+        )
+    }
+    assert not missing, f"reachable from the inference image but not declared: {missing}"
+
+
+def test_inference_image_has_no_training_stack():
+    third, _ = _closure(INFERENCE_ENTRYPOINTS)
+    training = {"mlflow", "prophet", "optuna", "sklearn", "scipy", "statsmodels", "onnx"}
+    assert not training & set(third), {m: third[m] for m in training & set(third)}

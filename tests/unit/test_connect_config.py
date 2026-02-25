@@ -33,6 +33,9 @@ def _clickhouse_columns() -> dict[str, set[str]]:
                 if tok and not tok[0].upper().startswith(("INDEX", "PROJECTION", "CONSTRAINT")):
                     cols.add(tok[0])
             tables[m.group(1)] = cols
+        # later migrations evolve tables with ALTER TABLE ... ADD COLUMN IF NOT EXISTS
+        for m in re.finditer(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+)", text):
+            tables.setdefault(m.group(1), set()).add(m.group(2))
     return tables
 
 

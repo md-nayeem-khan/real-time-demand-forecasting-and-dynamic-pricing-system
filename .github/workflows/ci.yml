@@ -41,6 +41,33 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: coverage, path: coverage.xml }
 
+  security-scan:
+    # Static analysis (Bandit) always runs. Snyk runs only when the repository
+    # has a SNYK_TOKEN secret, so forks and local clones stay green without one.
+    runs-on: ubuntu-latest
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip, cache-dependency-path: requirements*.txt }
+      - run: pip install "bandit[toml]==1.8.*" "pip-audit==2.*"
+      - name: Bandit (medium severity and above; skips configured in pyproject.toml)
+        run: bandit -c pyproject.toml -r src scripts --severity-level medium --confidence-level medium
+      - name: pip-audit (known CVEs in runtime dependencies)
+        # Advisory for now: orjson 3.13.0 has PYSEC advisories with no fixed release yet.
+        # Make this blocking once they are resolved (or orjson is dropped -- src/ never imports it).
+        continue-on-error: true
+        run: pip-audit -r requirements.txt -r requirements-inference.txt --progress-spinner off
+      - name: Snyk dependency scan
+        if: ${{ env.SNYK_TOKEN != '' }}
+        uses: snyk/actions/python-3.11@master
+        with:
+          args: --file=requirements.txt --package-manager=pip --severity-threshold=high
+      - name: Snyk skipped
+        if: ${{ env.SNYK_TOKEN == '' }}
+        run: echo "::notice::SNYK_TOKEN not configured - Snyk scan skipped"
+
   config-validation:
     # Everything that can be checked without running it: compose files, Helm chart, alert rules.
     runs-on: ubuntu-latest
@@ -73,7 +100,7 @@ jobs:
             prom/alertmanager:v0.28.1 check-config /a/alertmanager.local.yml
 
   image:
-    needs: [lint, unit-tests]
+    needs: [lint, unit-tests, security-scan]
     runs-on: ubuntu-latest
     permissions: { contents: read, packages: write, security-events: write }
     outputs:
@@ -105,6 +132,32 @@ jobs:
         uses: aquasecurity/trivy-action@0.28.0
         with:
           image-ref: ghcr.io/${{ github.repository_owner }}/pricing-system-api:sha-${{ github.sha }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+        if: github.event_name == 'push'
+      # Inference image (gRPC model server + model monitor): same SHA tag, so the chart's single
+      # image.tag pins both images to one commit.
+      - id: meta-inference
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/pricing-system-inference
+          tags: |
+            type=sha,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deployments/docker/Dockerfile.inference
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta-inference.outputs.tags }}
+          labels: ${{ steps.meta-inference.outputs.labels }}
+          cache-from: type=gha,scope=inference
+          cache-to: type=gha,mode=max,scope=inference
+      - name: Trivy scan inference image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository_owner }}/pricing-system-inference:sha-${{ github.sha }}
           severity: CRITICAL
           ignore-unfixed: true
           exit-code: "1"

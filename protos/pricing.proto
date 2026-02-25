@@ -1,0 +1,61 @@
+// Pricing engine service (issue #13).  Generated stubs: python scripts/gen_protos.py
+syntax = "proto3";
+
+package pricing.engine.v1;
+
+message ComputePriceRequest {
+  string request_id = 1;
+  string region_id = 2;
+  string product_type = 3;
+  // Opaque, already-hashed subject id: used ONLY for experiment bucketing, never as a price input
+  // (fairness: two users in the same context always get the same price from the same arm).
+  string subject_hash = 4;
+  int64 requested_at_ms = 5;   // 0 = now
+  int32 horizon_minutes = 6;   // forecast horizon to price on; 0 = default (5)
+  bool explain = 7;            // include the human-readable justification
+}
+
+message Factor {
+  string name = 1;
+  double value = 2;
+}
+
+message ComputePriceResponse {
+  string request_id = 1;
+  string quote_id = 2;
+  double price = 3;
+  double base_price = 4;
+  double surge_multiplier = 5;
+  double demand_score = 6;
+  double confidence = 7;
+  repeated Factor factors = 8;
+  string model_version = 9;
+  int32 rule_version = 10;
+  int64 valid_until_ms = 11;
+  bool degraded = 12;
+  string fallback_tier = 13;
+  repeated string constraints_applied = 14;
+  string experiment_id = 15;
+  string variant = 16;
+  string explanation = 17;
+  bool cached = 18;
+}
+
+message ExplainRequest {
+  string request_id = 1;
+}
+
+message ExplainResponse {
+  string request_id = 1;
+  bool found = 2;
+  string explanation = 3;
+  repeated Factor factors = 4;
+  repeated Factor shap = 5;
+  double price = 6;
+  double surge_multiplier = 7;
+}
+
+service PricingEngine {
+  rpc ComputePrice(ComputePriceRequest) returns (ComputePriceResponse);
+  rpc Explain(ExplainRequest) returns (ExplainResponse);
+}

@@ -7,7 +7,7 @@ export AWS_ACCESS_KEY_ID="$MINIO_ROOT_USER" AWS_SECRET_ACCESS_KEY="$MINIO_ROOT_P
 S3="aws --endpoint-url http://minio:9000"
 
 until $S3 s3 ls >/dev/null 2>&1; do sleep 1; done
-for b in models features backups mlflow flink; do
+for b in models features backups mlflow flink compliance-archive; do
   $S3 s3api head-bucket --bucket "$b" 2>/dev/null || $S3 s3 mb "s3://$b"
 done
 
@@ -20,4 +20,15 @@ $S3 s3api put-bucket-lifecycle-configuration --bucket features --lifecycle-confi
   '{"Rules":[{"ID":"features-2y","Status":"Enabled","Filter":{"Prefix":""},"Expiration":{"Days":730}}]}' || true
 $S3 s3api put-bucket-lifecycle-configuration --bucket backups --lifecycle-configuration \
   '{"Rules":[{"ID":"wal-3d","Status":"Enabled","Filter":{"Prefix":"postgres/wal/"},"Expiration":{"Days":3}}]}' || true
-echo "minio buckets ready"
+# compliance-archive: pruned compliance audit log segments + privacy request proofs (2 years).
+$S3 s3api put-bucket-versioning --bucket compliance-archive --versioning-configuration Status=Enabled
+$S3 s3api put-bucket-lifecycle-configuration --bucket compliance-archive --lifecycle-configuration \
+  '{"Rules":[{"ID":"compliance-2y","Status":"Enabled","Filter":{"Prefix":""},"Expiration":{"Days":730}}]}' || true
+
+# Encryption at rest (issue #18): default SSE-S3 (AES-256) on every bucket, served by the KMS key
+# configured on the minio service (MINIO_KMS_SECRET_KEY). Fails loudly if no KMS is configured.
+for b in models features backups mlflow flink compliance-archive; do
+  $S3 s3api put-bucket-encryption --bucket "$b" --server-side-encryption-configuration \
+    '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+done
+echo "minio buckets ready (SSE-S3 enabled)"

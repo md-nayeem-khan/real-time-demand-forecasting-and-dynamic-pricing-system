@@ -479,56 +479,144 @@ def feature_freshness() -> Dash:
 
 
 def ml_inference() -> Dash:
-    d = Dash("ml-inference", "ML: inference latency and accuracy", ["ml"])
-    d.row("Inference (budget: P99 < 10ms)")
+    d = Dash("ml-inference", "ML: inference latency, accuracy and drift", ["ml"])
+    req_p99 = "histogram_quantile(0.99, sum by (model_version, le) (rate(ml_inference_request_duration_seconds_bucket[5m])))"
+    d.row("Serving (budget: request P99 < 50ms, model P99 < 10ms)")
     d.stat(
-        "P99 inference",
+        "Request P99",
+        f"max({req_p99})",
+        "s",
+        thresholds=[(None, GREEN), (0.03, YELLOW), (0.05, RED)],
+    )
+    d.stat(
+        "Model P99 (per batch)",
         "max(histogram_quantile(0.99, sum by (model, le) (rate(ml_inference_duration_seconds_bucket[5m]))))",
         "s",
         thresholds=[(None, GREEN), (0.007, YELLOW), (0.01, RED)],
     )
-    d.stat("Inferences / s", "sum(rate(ml_inference_duration_seconds_count[1m]))", "ops")
+    d.stat("Requests / s", "sum(rate(ml_inference_requests_total[1m]))", "ops")
+    d.stat(
+        "Error + timeout rate",
+        'sum(rate(ml_inference_requests_total{outcome=~"error|timeout"}[5m])) / sum(rate(ml_inference_requests_total[5m]))',
+        "percentunit",
+        thresholds=[(None, GREEN), (0.005, YELLOW), (0.01, RED)],
+    )
     d.timeseries(
-        "Latency by model",
+        "Request latency by model version",
         [
+            (req_p99, "p99 {{model_version}}"),
+            (
+                "histogram_quantile(0.5, sum by (model_version, le) (rate(ml_inference_request_duration_seconds_bucket[5m])))",
+                "p50 {{model_version}}",
+            ),
             (
                 "histogram_quantile(0.99, sum by (model, le) (rate(ml_inference_duration_seconds_bucket[5m])))",
-                "p99 {{model}}",
-            ),
-            (
-                "histogram_quantile(0.5, sum by (model, le) (rate(ml_inference_duration_seconds_bucket[5m])))",
-                "p50 {{model}}",
+                "model p99 {{model}}",
             ),
         ],
         "s",
-        threshold=0.01,
+        threshold=0.05,
         w=12,
     )
     d.timeseries(
-        "Latency by horizon",
+        "Requests by outcome",
         [
             (
-                "histogram_quantile(0.99, sum by (horizon, le) (rate(ml_inference_duration_seconds_bucket[5m])))",
-                "p99 h={{horizon}}",
+                "sum by (model_version, outcome) (rate(ml_inference_requests_total[5m]))",
+                "{{model_version}} {{outcome}}",
             )
         ],
-        "s",
-        threshold=0.01,
+        "ops",
+        w=12,
+        stack=True,
+    )
+    d.timeseries(
+        "Rollout traffic split",
+        [("ml_rollout_traffic_percent", "{{model_version}} ({{role}})")],
+        "percent",
         w=12,
     )
-    d.row("Accuracy (target: MAPE < 15%)")
     d.timeseries(
-        "Rolling MAPE by horizon",
-        [("ml_model_mape", "{{model}} h={{horizon}}")],
-        "percentunit",
-        threshold=0.15,
-        w=24,
+        "Batch size (p50 / p99)",
+        [
+            (
+                "histogram_quantile(0.5, sum by (model_version, le) (rate(ml_inference_batch_size_bucket[5m])))",
+                "p50 {{model_version}}",
+            ),
+            (
+                "histogram_quantile(0.99, sum by (model_version, le) (rate(ml_inference_batch_size_bucket[5m])))",
+                "p99 {{model_version}}",
+            ),
+        ],
+        w=12,
     )
+    d.row("Online accuracy: served forecast vs observed bookings (target: MAPE < 15%)")
     d.stat(
-        "Worst MAPE",
+        "Worst pooled MAPE",
         "max(ml_model_mape)",
         "percentunit",
         thresholds=[(None, GREEN), (0.15, YELLOW), (0.18, RED)],
+    )
+    d.stat(
+        "Forecast/actual pairs (1h)",
+        'sum(ml_model_online_samples{region_id="_all"})',
+        desc="Below ~100 per horizon the MAPE is noise",
+    )
+    d.stat(
+        "Model monitor last ran",
+        "time() - ml_model_monitor_last_run_timestamp_seconds",
+        "s",
+        thresholds=[(None, GREEN), (60, YELLOW), (120, RED)],
+    )
+    d.stat(
+        "Forecast refresh age",
+        "time() - forecast_refresh_last_success_timestamp_seconds",
+        "s",
+        thresholds=[(None, GREEN), (90, YELLOW), (180, RED)],
+        desc="Forecasts expire 180s after the last refresh",
+    )
+    d.timeseries(
+        "Online MAPE by horizon (all regions)",
+        [("ml_model_mape", "{{model}} h={{horizon}}")],
+        "percentunit",
+        threshold=0.15,
+        w=12,
+    )
+    d.timeseries(
+        "Online MAPE by region (5-minute horizon)",
+        [
+            (
+                'ml_model_online_mape{horizon="5", region_id!="_all"}',
+                "{{model_version}} {{region_id}}",
+            )
+        ],
+        "percentunit",
+        threshold=0.15,
+        w=12,
+    )
+    d.row("Drift vs training (PSI: < 0.1 stable, 0.1-0.25 watch, > 0.25 drifted)")
+    d.timeseries(
+        "Prediction drift (5-minute forecasts)",
+        [("ml_prediction_drift_psi", "{{model_version}} {{region_id}}")],
+        threshold=0.25,
+        w=8,
+    )
+    d.timeseries(
+        "Share of drifted input features",
+        [("ml_feature_drift_share", "{{model_version}}")],
+        "percentunit",
+        threshold=0.3,
+        w=8,
+    )
+    d.timeseries(
+        "Retraining requests",
+        [
+            (
+                "sum by (reason, outcome) (increase(ml_retrain_triggers_total[1h]))",
+                "{{reason}} {{outcome}}",
+            )
+        ],
+        w=8,
     )
     d.timeseries_sql(
         "Model performance history (ClickHouse)",
@@ -584,6 +672,125 @@ def business() -> Dash:
         ],
         "percentunit",
         threshold=0.05,
+    )
+    return d
+
+
+def pricing() -> Dash:
+    d = Dash("pricing", "Pricing: decisions, fallbacks, constraints, experiments", ["pricing"])
+    d.row("Serving (SLO: P99 < 50ms, 503 only when every tier failed)")
+    p99 = 'histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{service="pricing-api",route="/api/v1/pricing/compute"}[5m])))'
+    d.stat("Compute P99", p99, "s", thresholds=[(None, GREEN), (0.03, YELLOW), (0.05, RED)])
+    d.stat("Prices / s", "sum(rate(pricing_decisions_total[1m]))", "ops")
+    d.stat(
+        "Degraded share",
+        "sum(rate(pricing_degraded_total[5m])) / clamp_min(sum(rate(pricing_decisions_total[5m])), 1e-9)",
+        "percentunit",
+        thresholds=[(None, GREEN), (0.01, YELLOW), (0.05, RED)],
+    )
+    d.stat(
+        "Cache hit ratio (L1+L2)",
+        'sum(rate(pricing_decisions_total{cached="true"}[5m])) / clamp_min(sum(rate(pricing_decisions_total[5m])), 1e-9)',
+        "percentunit",
+    )
+    d.timeseries(
+        "Decisions by forecast tier",
+        [("sum by (tier) (rate(pricing_decisions_total[5m]))", "{{tier}}")],
+        "ops",
+        stack=True,
+    )
+    d.timeseries(
+        "Degraded reasons",
+        [("sum by (reason) (rate(pricing_degraded_total[5m]))", "{{reason}}")],
+        "ops",
+        stack=True,
+    )
+    d.row("Surge")
+    d.timeseries(
+        "Surge multiplier p50 / p90 by region",
+        [
+            (
+                "histogram_quantile(0.5, sum by (region_id, le) (rate(pricing_surge_multiplier_bucket[5m])))",
+                "p50 {{region_id}}",
+            ),
+            (
+                "histogram_quantile(0.9, sum by (region_id, le) (rate(pricing_surge_multiplier_bucket[5m])))",
+                "p90 {{region_id}}",
+            ),
+        ],
+        "short",
+        w=12,
+    )
+    d.timeseries(
+        "Constraints applied",
+        [("sum by (constraint) (rate(pricing_constraint_applied_total[5m]))", "{{constraint}}")],
+        "ops",
+        w=12,
+    )
+    d.row("Resilience")
+    d.timeseries(
+        "Circuit breaker state (0 closed, 1 half-open, 2 open)",
+        [("max by (dependency) (circuit_breaker_state)", "{{dependency}}")],
+        "short",
+    )
+    d.timeseries(
+        "Audit pipeline",
+        [("sum by (outcome) (rate(pricing_audit_events_total[5m]))", "{{outcome}}")],
+        "ops",
+    )
+    d.stat(
+        "Rule cache age",
+        "max(pricing_rules_cache_age_seconds)",
+        "s",
+        thresholds=[(None, GREEN), (60, YELLOW), (300, RED)],
+    )
+    d.stat("Rate-limited / s", "sum(rate(api_rate_limited_total[5m]))", "ops")
+    d.stat(
+        "Auth failures / s",
+        'sum(rate(auth_events_total{outcome=~"denied|invalid|expired"}[5m]))',
+        "ops",
+    )
+    d.stat(
+        "Refresh-token reuse (24h)",
+        'sum(increase(auth_events_total{event="refresh",outcome="reuse"}[24h]))',
+        "short",
+        thresholds=[(None, GREEN), (1, RED)],
+    )
+    d.row("Experiments")
+    d.timeseries(
+        "Exposures / s by arm",
+        [
+            (
+                'sum by (experiment, variant) (rate(experiment_events_total{event="exposure"}[5m]))',
+                "{{experiment}} {{variant}}",
+            )
+        ],
+        "ops",
+        w=12,
+    )
+    d.timeseries(
+        "Conversion rate by arm (conversions / exposures, 1h)",
+        [
+            (
+                'sum by (experiment, variant) (increase(experiment_events_total{event="conversion"}[1h]))'
+                ' / clamp_min(sum by (experiment, variant) (increase(experiment_events_total{event="exposure"}[1h])), 1)',
+                "{{experiment}} {{variant}}",
+            )
+        ],
+        "percentunit",
+        w=12,
+    )
+    d.timeseries(
+        "Revenue per exposure by arm (1h)",
+        [
+            (
+                "sum by (experiment, variant) (increase(experiment_revenue_total[1h]))"
+                ' / clamp_min(sum by (experiment, variant) (increase(experiment_events_total{event="exposure"}[1h])), 1)',
+                "{{experiment}} {{variant}}",
+            )
+        ],
+        "short",
+        w=24,
     )
     return d
 
@@ -683,6 +890,7 @@ DASHBOARDS = {
     "feature-freshness": feature_freshness,
     "ml-inference": ml_inference,
     "business": business,
+    "pricing": pricing,
     "data-stores": data_stores,
 }
 

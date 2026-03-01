@@ -1,0 +1,46 @@
+# Copy to oncall.tfvars (git-ignored: it names people). Teams must match the `team` labels in the
+# Prometheus rules: platform, pricing, streaming, data, ml-platform, security.
+teams = {
+  platform = {
+    description = "API gateway, Kubernetes, SLOs"
+    time_zone   = "Asia/Dhaka"
+    primary     = ["oncall-a@example.com", "oncall-b@example.com", "oncall-c@example.com"]
+    secondary   = ["oncall-d@example.com", "oncall-e@example.com"]
+    lead        = "platform-lead@example.com"
+  }
+  pricing = {
+    description = "Pricing engine, rules, overrides, experiments"
+    time_zone   = "Asia/Singapore"
+    primary     = ["pricing-a@example.com", "pricing-b@example.com"]
+    secondary   = ["pricing-c@example.com"]
+    lead        = "pricing-lead@example.com"
+  }
+  streaming = {
+    description = "Kafka / Redpanda, Flink, Kafka Connect"
+    time_zone   = "Asia/Dhaka"
+    primary     = ["stream-a@example.com", "stream-b@example.com"]
+    secondary   = ["stream-c@example.com"]
+    lead        = "data-lead@example.com"
+  }
+  data = {
+    description = "Feature store, ClickHouse, PostgreSQL"
+    time_zone   = "Asia/Dhaka"
+    primary     = ["data-a@example.com", "data-b@example.com"]
+    secondary   = ["data-c@example.com"]
+    lead        = "data-lead@example.com"
+  }
+  ml-platform = {
+    description = "Inference, model monitoring, retraining"
+    time_zone   = "Asia/Singapore"
+    primary     = ["ml-a@example.com", "ml-b@example.com"]
+    secondary   = ["ml-c@example.com"]
+    lead        = "ml-lead@example.com"
+  }
+  security = {
+    description = "Auth, Vault, WAF, compliance audit chain"
+    time_zone   = "Asia/Dhaka"
+    primary     = ["sec-a@example.com", "sec-b@example.com"]
+    secondary   = ["sec-c@example.com"]
+    lead        = "security-lead@example.com"
+  }
+}

@@ -1,0 +1,29 @@
+# Service level agreements (issue #24). Read by the monthly SLA report (src/ops/sla_report.py);
+# the same numbers are hard-coded in deployments/observability/prometheus/rules/sla.yml, and
+# tests/unit/test_ops_reports.py fails if the two drift apart.
+#
+# An SLA is the external promise; the internal SLOs (slo.yml) are stricter alerts that page before
+# the SLA is at risk. Maintenance windows announced 72 h ahead are excluded from availability.
+services:
+  pricing-api:
+    description: Real-time price computation (rider-facing)
+    availability: 0.999          # share of non-5xx responses per calendar month
+    latency_p99_ms: 50           # monthly P99 of server-side latency
+    latency_good_ratio: 0.99     # share of requests answered within 50 ms
+  ingestion-api:
+    description: Event ingestion (partner / app backends)
+    availability: 0.999
+    latency_p99_ms: 100
+    latency_good_ratio: 0.95     # within 50 ms (the histogram bucket the SLI uses)
+
+data:
+  freshness:
+    description: Real-time features (supply_realtime, demand_1m, demand_15m) less than 1 minute behind their window
+    good_minutes_ratio: 0.995
+
+# Monthly error budget = (1 - availability) x requests. 99.9 % = 43.2 minutes of full outage / 30 days.
+error_budget_policy:
+  - remaining_below: 0.25
+    action: Freeze feature releases for the service; only reliability fixes and rollbacks ship.
+  - remaining_below: 0.0
+    action: SLA missed. Post-incident review within 5 business days, customer credit per contract.

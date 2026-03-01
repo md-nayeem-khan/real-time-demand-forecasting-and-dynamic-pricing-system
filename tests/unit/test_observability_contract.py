@@ -32,6 +32,9 @@ EXTERNAL_PREFIXES = (
     "otelcol_",
     "process_",
     "go_",
+    "kube_",  # kube-state-metrics (cost rules)
+    "container_",  # cAdvisor (cost rules)
+    "ALERTS",  # Prometheus synthetic series
 )
 PROMQL_WORDS = {
     # functions / operators / keywords that look like identifiers
@@ -57,6 +60,12 @@ PROMQL_WORDS = {
     "absent",
     "clamp_min",
     "clamp_max",
+    "label_replace",
+    "avg_over_time",
+    "max_over_time",
+    "min_over_time",
+    "quantile_over_time",
+    "humanize",
     "label_values",
     "le",
     "bool",
@@ -99,7 +108,7 @@ def _identifiers(expr: str) -> set[str]:
     expr = re.sub(r"\{[^}]*\}", "", expr)  # drop selectors
     expr = re.sub(r"\[[^\]]*\]", "", expr)  # drop ranges
     expr = re.sub(r"\b\d+(\.\d+)?([eE][-+]?\d+)?\b", "0", expr)  # numbers, incl. 1e-9
-    expr = re.sub(r"\b(by|without|on|ignoring)\s*\([^)]*\)", "", expr)
+    expr = re.sub(r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)", "", expr)
     return set(re.findall(r"[A-Za-z_:][A-Za-z0-9_:]*", expr)) - PROMQL_WORDS
 
 

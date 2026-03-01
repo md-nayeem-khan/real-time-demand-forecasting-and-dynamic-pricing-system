@@ -1,0 +1,62 @@
+# promtool unit tests for rules/sla.yml (CI: promtool test rules tests/*.yml)
+rule_files:
+  - ../rules/sla.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      # pricing-api: 1000 req/min, 2 of them 5xx (0.2 % > the 0.1 % budget); 99.5 % under 50 ms
+      - series: 'http_requests_total{service="pricing-api",status="200"}'
+        values: "0+998x120"
+      - series: 'http_requests_total{service="pricing-api",status="503"}'
+        values: "0+2x120"
+      - series: 'http_request_duration_seconds_bucket{service="pricing-api",le="0.05"}'
+        values: "0+995x120"
+      - series: 'http_request_duration_seconds_bucket{service="pricing-api",le="+Inf"}'
+        values: "0+1000x120"
+      - series: 'http_request_duration_seconds_count{service="pricing-api"}'
+        values: "0+1000x120"
+      # demand_1m goes stale at minute 60 and stays stale
+      - series: 'feature_stale{feature_group="demand_1m"}'
+        values: "0x60 1x60"
+      - series: 'feature_stale{feature_group="supply_realtime"}'
+        values: "0x120"
+    promql_expr_test:
+      - expr: sla:availability:ratio_rate5m
+        eval_time: 30m
+        exp_samples:
+          - labels: 'sla:availability:ratio_rate5m{service="pricing-api"}'
+            value: 0.998
+      - expr: sla:latency_good:ratio_rate5m
+        eval_time: 30m
+        exp_samples:
+          - labels: 'sla:latency_good:ratio_rate5m{service="pricing-api"}'
+            value: 0.9949999999999999
+      - expr: sla:availability_error_budget:remaining_30d
+        eval_time: 1h
+        exp_samples:   # 0.2 % errors against a 0.1 % budget: the budget is overspent twice
+          - labels: 'sla:availability_error_budget:remaining_30d{service="pricing-api"}'
+            value: -1.0000000000000018
+      - expr: sla:freshness_good:bool
+        eval_time: 30m
+        exp_samples:
+          - labels: 'sla:freshness_good:bool'
+            value: 1
+    alert_rule_test:
+      - alertname: SlaAvailabilityBreached
+        eval_time: 1h
+        exp_alerts:
+          - exp_labels: { severity: critical, team: platform, service: pricing-api }
+            exp_annotations:
+              summary: "pricing-api 30-day availability 99.8% is below the 99.9 % SLA"
+              runbook: docs/runbooks/sla-breach.md
+      - alertname: SlaLatencyBudgetLow
+        eval_time: 1h
+        exp_alerts: []
+      - alertname: DataFreshnessSlaBreach
+        eval_time: 70m
+        exp_alerts:
+          - exp_labels: { severity: critical, team: data }
+            exp_annotations:
+              summary: "Real-time features have been stale for 5 minutes (freshness SLA: data < 1 min behind)"
+              runbook: docs/runbooks/stale-features.md

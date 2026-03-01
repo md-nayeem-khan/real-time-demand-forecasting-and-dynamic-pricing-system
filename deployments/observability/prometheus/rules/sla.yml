@@ -1,0 +1,87 @@
+# SLA monitoring (issue #24). Targets live in config/ops/sla.yaml; the monthly report
+# (python -m src.ops.sla_report) reads the same SLIs for a calendar month.
+#
+#   availability   share of non-5xx responses                    target 99.9 %  (pricing-api, ingestion-api)
+#   latency        P99 < 50 ms; SLI = share of requests <= 50 ms   target 99 % of requests within 50 ms
+#   freshness      share of minutes in which no real-time feature group (supply_realtime, demand_1m,
+#                  demand_15m) is stale against its own budget (60-120 s: "data < 1 min behind")
+#                                                                target 99.5 % of minutes
+#
+# The *_rate30d rules are what the SLA dashboard shows; the alerts fire on error-budget burn, not
+# on the monthly number (by the time a monthly SLA is visibly breached it is too late to act).
+groups:
+  - name: sla-sli
+    interval: 1m
+    rules:
+      - record: sla:availability:ratio_rate5m
+        expr: |
+          1 - (
+            sum by (service) (rate(http_requests_total{service=~"pricing-api|ingestion-api",status=~"5.."}[5m]))
+            / clamp_min(sum by (service) (rate(http_requests_total{service=~"pricing-api|ingestion-api"}[5m])), 1e-9)
+          )
+      - record: sla:latency_good:ratio_rate5m
+        expr: |
+          sum by (service) (rate(http_request_duration_seconds_bucket{service=~"pricing-api|ingestion-api",le="0.05"}[5m]))
+            / clamp_min(sum by (service) (rate(http_request_duration_seconds_count{service=~"pricing-api|ingestion-api"}[5m])), 1e-9)
+      - record: sla:freshness_good:bool
+        expr: 1 - max(feature_stale{feature_group=~"supply_realtime|demand_1m|demand_15m"})
+
+  - name: sla-30d
+    interval: 5m
+    rules:
+      - record: sla:availability:ratio_rate30d
+        expr: |
+          1 - (
+            sum by (service) (increase(http_requests_total{service=~"pricing-api|ingestion-api",status=~"5.."}[30d]))
+            / clamp_min(sum by (service) (increase(http_requests_total{service=~"pricing-api|ingestion-api"}[30d])), 1e-9)
+          )
+      - record: sla:latency_good:ratio_rate30d
+        expr: |
+          sum by (service) (increase(http_request_duration_seconds_bucket{service=~"pricing-api|ingestion-api",le="0.05"}[30d]))
+            / clamp_min(sum by (service) (increase(http_request_duration_seconds_count{service=~"pricing-api|ingestion-api"}[30d])), 1e-9)
+      - record: sla:latency_p99:seconds_30d
+        expr: |
+          histogram_quantile(0.99, sum by (service, le) (increase(http_request_duration_seconds_bucket{service=~"pricing-api|ingestion-api"}[30d])))
+      - record: sla:freshness_good:ratio_30d
+        expr: avg_over_time(sla:freshness_good:bool[30d])
+      # Share of the 30-day error budget (0.1 % of requests) still unspent: 1 = untouched, <= 0 = SLA missed.
+      - record: sla:availability_error_budget:remaining_30d
+        expr: 1 - ((1 - sla:availability:ratio_rate30d) / 0.001)
+
+  - name: sla-alerts
+    rules:
+      - alert: SlaErrorBudgetLow
+        expr: sla:availability_error_budget:remaining_30d < 0.25
+        for: 30m
+        labels: { severity: warning, team: platform }
+        annotations:
+          summary: "{{ $labels.service }} has {{ $value | humanizePercentage }} of its 30-day error budget left: freeze risky changes"
+          runbook: docs/runbooks/sla-breach.md
+      - alert: SlaAvailabilityBreached
+        expr: sla:availability:ratio_rate30d < 0.999
+        for: 30m
+        labels: { severity: critical, team: platform }
+        annotations:
+          summary: "{{ $labels.service }} 30-day availability {{ $value | humanizePercentage }} is below the 99.9 % SLA"
+          runbook: docs/runbooks/sla-breach.md
+      - alert: SlaLatencyBudgetLow
+        expr: sla:latency_good:ratio_rate30d{service="pricing-api"} < 0.99
+        for: 30m
+        labels: { severity: warning, team: pricing }
+        annotations:
+          summary: "Only {{ $value | humanizePercentage }} of pricing requests answered within 50 ms over 30 days (SLA P99 < 50 ms)"
+          runbook: docs/runbooks/sla-breach.md
+      - alert: DataFreshnessSlaBreach
+        expr: sla:freshness_good:bool == 0
+        for: 5m
+        labels: { severity: critical, team: data }
+        annotations:
+          summary: "Real-time features have been stale for 5 minutes (freshness SLA: data < 1 min behind)"
+          runbook: docs/runbooks/stale-features.md
+      - alert: DataFreshnessSlaAtRisk
+        expr: sla:freshness_good:ratio_30d < 0.995
+        for: 30m
+        labels: { severity: warning, team: data }
+        annotations:
+          summary: "Features were fresh {{ $value | humanizePercentage }} of minutes over 30 days (SLA 99.5 %)"
+          runbook: docs/runbooks/sla-breach.md

@@ -1,0 +1,33 @@
+# Cost model for in-cluster cost monitoring (issue #25). Unit prices are on-demand list prices for
+# the instance family the node groups use (m6i, us-east-1, Dec 2026), split per vCPU and per GiB
+# the way OpenCost does. Savings plans / spot make the real bill lower: treat the numbers as a
+# consistent yardstick for trends, budgets and right-sizing, not as the invoice. The invoice comes
+# from AWS Cost Explorer filtered by the same tags (deployments/finops/budgets.tf).
+#
+# Mirrored in deployments/observability/prometheus/rules/cost.yml; tests/unit/test_bi_finops.py fails
+# if the two drift apart.
+unit_prices_usd_per_hour:
+  cpu_core: 0.0240
+  memory_gib: 0.0032
+hours_per_month: 730
+
+# Monthly budgets per owning team (the `team` label on workloads), in USD for the pricing namespaces.
+budgets_usd_per_month:
+  platform: 1500
+  pricing: 3000
+  data: 2500
+  ml-platform: 2000
+  streaming: 2500
+  security: 300
+
+alert_thresholds:          # share of the budget the projected month may reach
+  warning: 0.8
+  critical: 1.0
+
+# Right-sizing (src/finops/cost_report.py): a container is over-provisioned when its P95 usage
+# over 7 days is below this share of its request, under-provisioned above the upper share.
+rightsizing:
+  lookback: 7d
+  over_provisioned_below: 0.4
+  under_provisioned_above: 0.9
+  headroom: 1.3            # recommended request = P95 usage x headroom

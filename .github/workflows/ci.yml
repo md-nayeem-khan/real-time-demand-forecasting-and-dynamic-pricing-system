@@ -36,10 +36,14 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip, cache-dependency-path: requirements*.txt }
       - run: pip install -r requirements-dev.txt
-      - name: Unit tests (fast set; ML training tests run in the nightly job)
-        run: pytest tests/unit --cov=src --cov-report=xml --cov-report=term-missing:skip-covered
+      - name: Unit tests, parallel, 80 % coverage gate (ML training tests run in the nightly job)
+        run: |
+          pytest tests/unit -n auto --dist loadfile \
+            --cov=src --cov-report=xml --cov-report=term --cov-fail-under=80 \
+            --junitxml=junit-unit.xml
       - uses: actions/upload-artifact@v4
-        with: { name: coverage, path: coverage.xml }
+        if: always()
+        with: { name: unit-test-results, path: "coverage.xml\njunit-unit.xml" }
 
   security-scan:
     # Static analysis (Bandit) always runs. Snyk runs only when the repository
@@ -90,10 +94,11 @@ jobs:
         run: |
           curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
           ./kubeconform -strict -summary -ignore-missing-schemas /tmp/us-east-1.yaml /tmp/eu-west-1.yaml /tmp/ap-southeast-1.yaml
-      - name: promtool check rules / config
+      - name: promtool check + unit-test rules
         run: |
-          docker run --rm -v "$PWD/deployments/observability/prometheus:/p" --entrypoint promtool \
-            prom/prometheus:v3.0.1 check rules /p/rules/*.yml
+          # the glob must expand inside the container, not on the runner
+          docker run --rm -v "$PWD/deployments/observability/prometheus:/p" -w /p --entrypoint sh \
+            prom/prometheus:v3.0.1 -c 'promtool check rules rules/*.yml && cd tests && promtool test rules *.yml'
       - name: amtool check-config
         run: |
           docker run --rm -v "$PWD/deployments/observability/alertmanager:/a" --entrypoint amtool \
@@ -176,10 +181,38 @@ jobs:
       - name: Bring up core, streaming, features
         run: |
           docker compose --profile core --profile streaming --profile features up -d --build --wait --wait-timeout 300
-      - name: Integration tests
-        run: pytest tests/integration -m integration -v
+      - name: Integration tests (Compose stack + self-provisioned testcontainers)
+        run: pytest tests/integration -m integration -v -n 2 --dist loadfile --junitxml=junit-integration.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: integration-test-results, path: junit-integration.xml }
       - name: Dump logs on failure
         if: failure()
         run: docker compose --profile core --profile streaming --profile features logs --no-color --tail 200
       - if: always()
         run: docker compose --profile core --profile streaming --profile features down -v
+
+  load-smoke:
+    # Short Locust run against the pricing API (rate limits lifted by the load-test overlay). Fails
+    # only on request errors: shared CI runners are too noisy to gate on latency budgets, which
+    # are checked by the scheduled full-size run (docs/performance.md).
+    needs: [unit-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE: docker compose -f deployments/docker/docker-compose.yml -f deployments/docker/docker-compose.loadtest.yml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip, cache-dependency-path: requirements*.txt }
+      - run: pip install -r requirements-dev.txt
+      - run: $COMPOSE --profile core --profile pricing up -d --build --wait --wait-timeout 300
+      - run: python scripts/migrate.py && python -m scripts.seed_dev_data
+      - name: Locust smoke (2 min)
+        env: { LOAD_PROFILE: smoke, LOAD_SCALE: "2.5", LOAD_DURATION: "120", LOAD_SEED: "1", LOAD_ENFORCE: failures }
+        run: locust -f tests/load/locustfile.py --headless --host http://127.0.0.1:8000 --only-summary
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: load-smoke-report, path: reports/load }
+      - if: always()
+        run: $COMPOSE --profile core --profile pricing down -v

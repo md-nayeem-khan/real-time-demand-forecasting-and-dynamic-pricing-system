@@ -10,6 +10,8 @@ This document outlines potential enhancements, advanced features, and technical 
 
 ### 1. Deep Learning for Long-Term Forecasting
 
+> **Researched (issue #29):** [research/deep-learning-forecasting.md](research/deep-learning-forecasting.md). Direct XGBoost beat LSTM and Transformer at 1-24 h on current data; revisit criteria are listed there.
+
 **Current State:** Tree-based models (XGBoost) for 1-60 minute forecasts
 
 **Proposed Enhancement:**
@@ -30,6 +32,8 @@ This document outlines potential enhancements, advanced features, and technical 
 ---
 
 ### 2. Reinforcement Learning-Based Pricing
+
+> **Researched (issue #30):** [research/rl-pricing.md](research/rl-pricing.md). Contextual bandits inside the rule engine's guardrails; rollout plan included.
 
 **Current State:** Rule-based pricing optimization with demand forecasts
 
@@ -125,6 +129,8 @@ Kafka Stream → Feature Computation → Online Model Update → Model Registry
 ## System Architecture & Infrastructure
 
 ### 6. Multi-Region Active-Active Deployment
+
+> **Designed (issue #31):** [architecture/multi-region.md](../architecture/multi-region.md).
 
 **Current State:** Regional isolation with DNS-triggered standby failover in base-price mode (see [Failure Scenarios #6](failure-scenarios.md)) — the standby serves static prices until state warms
 
@@ -282,6 +288,8 @@ ALERT: Feature 'rolling_avg_demand_7d' for region 'sg-central'
 ## Business & Product
 
 ### 14. Personalized Pricing Segments
+
+> **Designed (issue #32):** [architecture/personalized-pricing.md](../architecture/personalized-pricing.md). Benefits on top of a common price, never surcharges.
 
 **Current State:** Region-level pricing (no personalization)
 

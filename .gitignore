@@ -215,3 +215,11 @@ artifacts/
 .pytest_cache/
 .ruff_cache/
 deployments/docker/certs/
+reports/
+
+# Terraform (deployments/pagerduty, deployments/waf)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+.terraform.lock.hcl

@@ -9,3 +9,6 @@ black>=24.8
 mypy>=1.11
 types-PyYAML
 locust>=2.31
+pytest-xdist>=3.6           # parallel test execution (CI: -n auto)
+testcontainers[postgres,redis,kafka]>=4.8   # self-provisioned integration dependencies
+py-spy>=0.3.14              # sampling profiler for the running API (docs/performance.md)

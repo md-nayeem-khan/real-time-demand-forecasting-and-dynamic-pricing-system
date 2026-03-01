@@ -14,6 +14,7 @@
 #   pricing        pricing REST API (:8000, Swagger at /docs) + pricing gRPC engine (needs core)
 #   gateway        NGINX TLS 1.3 gateway in front of the pricing API (:8443; run scripts.gen_certs first)
 #   security       dev-mode Vault (:8200) + bootstrap (KV secrets, transit key, AppRole)
+#   chaos          Toxiproxy in front of the pricing API's Redis / PostgreSQL (chaos drills)
 #
 #   docker compose --profile core --profile streaming up -d      (see the Makefile)
 name: pricing-system
@@ -609,11 +610,20 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        printf '%s' "$$PAGERDUTY_ROUTING_KEY" > /tmp/pagerduty_key
+        # one key file per team (issue #24); PAGERDUTY_ROUTING_KEY_<TEAM> overrides the shared key
+        for t in platform pricing streaming data ml-platform security; do
+          k=$$(printenv "PAGERDUTY_ROUTING_KEY_$$(echo $$t | tr a-z- A-Z_)" || true)
+          printf '%s' "$${k:-$$PAGERDUTY_ROUTING_KEY}" > /tmp/pagerduty-$$t
+        done
         if [ -n "$$PAGERDUTY_ROUTING_KEY" ]; then CFG=/etc/alertmanager/alertmanager.yml; else CFG=/etc/alertmanager/alertmanager.local.yml; fi
         exec /bin/alertmanager --config.file=$$CFG --storage.path=/alertmanager
     environment:
       PAGERDUTY_ROUTING_KEY: ${PAGERDUTY_ROUTING_KEY:-}
+      PAGERDUTY_ROUTING_KEY_PRICING: ${PAGERDUTY_ROUTING_KEY_PRICING:-}
+      PAGERDUTY_ROUTING_KEY_STREAMING: ${PAGERDUTY_ROUTING_KEY_STREAMING:-}
+      PAGERDUTY_ROUTING_KEY_DATA: ${PAGERDUTY_ROUTING_KEY_DATA:-}
+      PAGERDUTY_ROUTING_KEY_ML_PLATFORM: ${PAGERDUTY_ROUTING_KEY_ML_PLATFORM:-}
+      PAGERDUTY_ROUTING_KEY_SECURITY: ${PAGERDUTY_ROUTING_KEY_SECURITY:-}
     volumes: ["../observability/alertmanager:/etc/alertmanager:ro"]
     ports: ["9093:9093"]
     mem_limit: 128m
@@ -758,7 +768,7 @@ services:
   # the dev Vault start the `security` profile and set SECRETS_BACKEND=vault + VAULT_ROLE_ID /
   # VAULT_SECRET_ID printed by vault-init.
   pricing-api:
-    image: pricing-system/api:local
+    image: ${API_IMAGE:-pricing-system/api:local}   # API_IMAGE: run a separately tagged build
     build: { context: ../.., dockerfile: deployments/docker/Dockerfile.api }
     profiles: [pricing]
     # proxy headers trusted from any peer: only the gateway / other containers reach this port
@@ -768,6 +778,15 @@ services:
       <<: *app-env
       SERVICE_NAME: pricing-api
       REDIS_CLUSTER_REMAP_LOCALHOST: "false"
+      # Chaos drills route Redis / PostgreSQL through Toxiproxy (`make chaos-up`, issue #21);
+      # load tests lift the per-client / per-IP limits (`make loadtest-up`, issue #23).
+      REDIS_URL: ${PRICING_REDIS_URL:-redis://redis:6379/0}
+      DATABASE_URL: ${PRICING_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-pricing}:${POSTGRES_PASSWORD:-pricing}@pgbouncer:6432/pricing}
+      API_RATE_LIMIT_USER_PER_MIN: ${API_RATE_LIMIT_USER_PER_MIN:-1000}
+      API_RATE_LIMIT_IP_PER_MIN: ${API_RATE_LIMIT_IP_PER_MIN:-5000}
+      API_RATE_LIMIT_GLOBAL_PER_SEC: ${API_RATE_LIMIT_GLOBAL_PER_SEC:-15000}
+      PRICING_AUDIT_ENABLED: ${PRICING_AUDIT_ENABLED:-true}
+      OTEL_ENABLED: ${PRICING_OTEL_ENABLED:-true}
       SECRETS_BACKEND: ${SECRETS_BACKEND:-env}
       VAULT_ADDR: http://vault:8200
       VAULT_ROLE_ID: ${VAULT_ROLE_ID:-}
@@ -785,7 +804,7 @@ services:
     logging: *default-logging
 
   pricing-engine:
-    image: pricing-system/api:local
+    image: ${API_IMAGE:-pricing-system/api:local}
     profiles: [pricing]
     command: ["python", "-m", "src.pricing.server"]
     depends_on: [pricing-api]  # same image: built once by pricing-api
@@ -820,6 +839,21 @@ services:
       interval: 10s
       timeout: 3s
       retries: 6
+    mem_limit: 64m
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ================================================================== chaos
+  # Toxiproxy between the pricing API and Redis / PostgreSQL (issue #21): drills add latency or cut
+  # a dependency without touching it. Only used when PRICING_REDIS_URL / PRICING_DATABASE_URL point
+  # here (`make chaos-up`). The API port is bound to 127.0.0.1: it can break the stack.
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    profiles: [chaos]
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes:
+      - ./chaos/toxiproxy.json:/config/toxiproxy.json:ro
+    ports: ["127.0.0.1:8474:8474"]
     mem_limit: 64m
     restart: unless-stopped
     logging: *default-logging

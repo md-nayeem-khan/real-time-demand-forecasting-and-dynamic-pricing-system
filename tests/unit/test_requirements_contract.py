@@ -128,7 +128,9 @@ def test_fastapi_form_endpoints_have_python_multipart():
         and re.search(r"\b(Form|File|UploadFile)\(", f.read_text(encoding="utf-8"))
     ]
     if users:
-        assert "python-multipart" in _declared(), f"{users} use Form/File but python-multipart is missing"
+        assert (
+            "python-multipart" in _declared()
+        ), f"{users} use Form/File but python-multipart is missing"
 
 
 def test_closure_actually_reaches_the_modules_that_matter():

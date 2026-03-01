@@ -1,0 +1,59 @@
+{{- /* Scheduled reports (issues #24, #25): SLA, BI and cost reports run in-cluster because
+Prometheus and ClickHouse are not reachable from CI. Same image, config and secrets as the services. */}}
+{{- range $name, $job := .Values.cronJobs }}
+{{- if $job.enabled }}
+{{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "pricing.svcname" $ctx }}
+  labels:
+    {{- include "pricing.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+    {{- include "pricing.costLabels" (dict "root" $ "team" $job.team) | nindent 4 }}
+spec:
+  schedule: {{ $job.schedule | quote }}
+  timeZone: {{ $job.timeZone | default "UTC" | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: {{ $job.activeDeadlineSeconds | default 1800 }}
+      template:
+        metadata:
+          labels:
+            {{- include "pricing.selector" $ctx | nindent 12 }}
+            {{- include "pricing.costLabels" (dict "root" $ "team" $job.team) | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ include "pricing.serviceAccountName" $ }}
+          automountServiceAccountToken: false
+          securityContext: {{- toYaml $.Values.podSecurityContext | nindent 12 }}
+          {{- with $.Values.imagePullSecrets }}
+          imagePullSecrets: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: {{ $name }}
+              image: {{ include "pricing.image" $ }}
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              command: {{- toYaml $job.command | nindent 16 }}
+              env:
+                - { name: SERVICE_NAME, value: {{ $name | quote }} }
+                {{- range $k, $v := $job.env }}
+                - { name: {{ $k }}, value: {{ $v | quote }} }
+                {{- end }}
+              envFrom:
+                - configMapRef: { name: {{ include "pricing.fullname" $ }}-config }
+                - secretRef: { name: {{ $.Values.secrets.existingSecret }} }
+              resources: {{- toYaml ($job.resources | default dict) | nindent 16 }}
+              securityContext: {{- toYaml $.Values.containerSecurityContext | nindent 16 }}
+              volumeMounts:
+                - { name: tmp, mountPath: /tmp }
+          volumes:
+            - { name: tmp, emptyDir: {} }
+{{- end }}
+{{- end }}

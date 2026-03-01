@@ -1,0 +1,90 @@
+name: Chaos drill
+
+# Monthly chaos drill (issue #21). Two jobs:
+#   compose-drill   always: the Compose stack on the runner + `python -m src.chaos.runner`
+#                   (pod kill, broker kill with a zero-data-loss ledger, latency, dependency
+#                   failures, CPU / memory exhaustion). Report uploaded as an artifact.
+#   staging-litmus  only when the CHAOS_STAGING_CLUSTER variable is set: the LitmusChaos engines in
+#                   deployments/kubernetes/chaos against staging, one at a time, each judged by
+#                   its ChaosResult verdict (HTTP + Prometheus steady-state probes).
+on:
+  schedule:
+    - cron: "0 6 1 * *"          # 06:00 UTC on the 1st of every month
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Comma-separated experiment names (default all)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chaos-drill
+  cancel-in-progress: false
+
+jobs:
+  compose-drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      COMPOSE: docker compose
+      PROFILES: --profile core --profile streaming --profile apps --profile pricing --profile chaos
+      PRICING_REDIS_URL: redis://toxiproxy:16379/0
+      PRICING_DATABASE_URL: postgresql+psycopg://pricing:pricing@toxiproxy:16432/pricing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip, cache-dependency-path: requirements*.txt }
+      - run: pip install -r requirements.txt
+      - name: Start the stack (with Toxiproxy in front of Redis / PostgreSQL)
+        run: $COMPOSE $PROFILES up -d --build --wait --wait-timeout 420
+      - name: Migrations + reference data
+        run: python scripts/migrate.py && python -m scripts.seed_dev_data
+      - name: Run the drill
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          ARGS=""
+          if [ -n "$ONLY" ]; then ARGS="--only $ONLY"; fi
+          python -m src.chaos.runner $ARGS --report-dir reports/chaos
+      - name: Upload the drill report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: chaos-drill-report, path: reports/chaos, retention-days: 400 }
+      - name: Dump logs on failure
+        if: failure()
+        run: $COMPOSE $PROFILES logs --no-color --tail 200
+      - if: always()
+        run: $COMPOSE $PROFILES down -v
+
+  staging-litmus:
+    if: ${{ vars.CHAOS_STAGING_CLUSTER != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: staging
+    permissions: { id-token: write, contents: read }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.STAGING_REGION }}
+      - run: aws eks update-kubeconfig --name "${{ vars.CHAOS_STAGING_CLUSTER }}"
+      - name: RBAC
+        run: kubectl apply -f deployments/kubernetes/chaos/rbac.yaml
+      - name: Run each ChaosEngine and check its verdict
+        run: |
+          set -euo pipefail
+          failed=0
+          for f in deployments/kubernetes/chaos/{pod-delete-pricing-api,network-latency-redis,network-loss-redis,network-loss-postgres,cpu-hog-pricing-api,memory-hog-pricing-api,pod-delete-kafka-broker}.yaml; do
+            name=$(yq '.metadata.name' "$f"); ns=$(yq '.metadata.namespace' "$f"); exp=$(yq '.spec.experiments[0].name' "$f")
+            kubectl -n "$ns" delete chaosengine "$name" --ignore-not-found
+            kubectl apply -f "$f"
+            kubectl -n "$ns" wait chaosengine "$name" --for=jsonpath='{.status.engineStatus}'=completed --timeout=15m
+            verdict=$(kubectl -n "$ns" get chaosresult "$name-$exp" -o jsonpath='{.status.experimentStatus.verdict}')
+            echo "$name: $verdict"
+            [ "$verdict" = "Pass" ] || failed=1
+            sleep 120   # let SLO windows settle before the next fault
+          done
+          exit $failed

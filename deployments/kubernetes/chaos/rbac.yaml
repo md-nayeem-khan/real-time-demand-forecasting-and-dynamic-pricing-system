@@ -1,0 +1,56 @@
+# Service accounts the Litmus experiment pods run as (issue #21), one per targeted namespace
+# (`pricing`, `streaming`): chaos can only touch what the drill targets.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pricing-chaos
+  namespace: pricing
+  labels: { app.kubernetes.io/part-of: pricing-chaos }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pricing-chaos
+  namespace: streaming
+  labels: { app.kubernetes.io/part-of: pricing-chaos }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pricing-chaos
+  labels: { app.kubernetes.io/part-of: pricing-chaos }
+rules:
+  - apiGroups: [""]
+    resources: [pods, events, configmaps, secrets, services]
+    verbs: [create, delete, get, list, patch, update, deletecollection]
+  - apiGroups: [""]
+    resources: [pods/log, pods/exec]
+    verbs: [get, list, create]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, replicasets, daemonsets]
+    verbs: [get, list]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create, delete, get, list, deletecollection]
+  - apiGroups: [litmuschaos.io]
+    resources: [chaosengines, chaosexperiments, chaosresults]
+    verbs: [create, delete, get, list, patch, update]
+---
+# Bound per namespace (RoleBinding to the ClusterRole): no cluster-wide pod deletion rights.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pricing-chaos
+  namespace: pricing
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: pricing-chaos }
+subjects:
+  - { kind: ServiceAccount, name: pricing-chaos, namespace: pricing }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pricing-chaos
+  namespace: streaming
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: pricing-chaos }
+subjects:
+  - { kind: ServiceAccount, name: pricing-chaos, namespace: streaming }

@@ -9,6 +9,7 @@ metadata:
   labels:
     {{- include "pricing.labels" $ | nindent 4 }}
     app.kubernetes.io/component: {{ $name }}
+    {{- include "pricing.costLabels" (dict "root" $ "team" $svc.team) | nindent 4 }}
 spec:
   {{- if not (and $svc.hpa $svc.hpa.enabled) }}
   replicas: {{ $svc.replicas }}
@@ -21,7 +22,9 @@ spec:
     matchLabels: {{- include "pricing.selector" $ctx | nindent 6 }}
   template:
     metadata:
-      labels: {{- include "pricing.selector" $ctx | nindent 8 }}
+      labels:
+        {{- include "pricing.selector" $ctx | nindent 8 }}
+        {{- include "pricing.costLabels" (dict "root" $ "team" $svc.team) | nindent 8 }}
       annotations:
         # roll pods when the (non-secret) config changes
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}

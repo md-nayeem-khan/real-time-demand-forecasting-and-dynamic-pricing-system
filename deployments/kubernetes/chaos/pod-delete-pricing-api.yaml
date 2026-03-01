@@ -1,0 +1,55 @@
+# Random pod kills: delete a third of the pricing API pods every 15 s for 2 min (PDB + 3 replicas => no customer errors).
+apiVersion: litmuschaos.io/v1alpha1
+kind: ChaosEngine
+metadata:
+  name: pricing-api-pod-delete
+  namespace: pricing
+  labels: { app.kubernetes.io/part-of: pricing-chaos }
+spec:
+  engineState: active
+  annotationCheck: "false"
+  appinfo:
+    appns: pricing
+    applabel: "app.kubernetes.io/component=pricing-api"
+    appkind: deployment
+  chaosServiceAccount: pricing-chaos
+  jobCleanUpPolicy: retain
+  experiments:
+    - name: pod-delete
+      spec:
+        components:
+          env:
+              - { name: TOTAL_CHAOS_DURATION, value: "120" }
+              - { name: CHAOS_INTERVAL, value: "15" }
+              - { name: FORCE, value: "true" }
+              - { name: PODS_AFFECTED_PERC, value: "34" }
+              - { name: SEQUENCE, value: "parallel" }
+        probe:
+          # steady state 1: the API stays ready the whole time (Continuous)
+          - name: pricing-api-ready
+            type: httpProbe
+            mode: Continuous
+            httpProbe/inputs:
+              url: http://pricing-system-pricing-api.pricing.svc/ready
+              insecureSkipVerify: false
+              method:
+                get: { criteria: "==", responseCode: "200" }
+            runProperties: { probeTimeout: 2s, interval: 2s, retry: 2, probePollingInterval: 2s }
+          # steady state 2: 5xx ratio inside the 99.9 % SLO at the end of the fault (Edge = before and after)
+          - name: pricing-api-error-ratio
+            type: promProbe
+            mode: Edge
+            promProbe/inputs:
+              endpoint: http://prometheus.observability.svc:9090
+              query: 'service:http_errors:ratio_rate5m{service="pricing-api"}'
+              comparator: { criteria: "<=", value: "0.001" }
+            runProperties: { probeTimeout: 5s, interval: 5s, retry: 2 }
+          # steady state 3: P99 inside the 50 ms SLO
+          - name: pricing-api-p99
+            type: promProbe
+            mode: Edge
+            promProbe/inputs:
+              endpoint: http://prometheus.observability.svc:9090
+              query: 'service:http_request_duration_seconds:p99_5m{service="pricing-api"}'
+              comparator: { criteria: "<=", value: "0.05" }
+            runProperties: { probeTimeout: 5s, interval: 5s, retry: 2 }

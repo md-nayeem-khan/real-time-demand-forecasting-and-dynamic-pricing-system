@@ -5,7 +5,7 @@ config/regions.yaml -- read the online features, assemble the model vector with 
 training pipeline uses (src/features/engineering.py: no training/serving skew), predict all
 horizons in one call, explain the 5-minute horizon with TreeSHAP, and write it all to Redis.
 
-Failure policy (docs/architecture/data-flow.md): if the real-time feature groups are missing the
+Failure policy (architecture/data-flow.md): if the real-time feature groups are missing the
 cycle is SKIPPED and the previous forecast stays valid until its 180s TTL -- three missed cycles --
 after which the pricing API's fallback ladder takes over. A refresh failure never deletes data.
 """

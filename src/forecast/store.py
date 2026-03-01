@@ -1,7 +1,7 @@
 """Forecast store: the contract between the forecast refresher (writer) and the pricing API (reader).
 
 Pre-computed forecasts are the reason the pricing request path never runs a model
-(docs/architecture/data-flow.md, SA-1). Keys (standalone Redis, REDIS_URL)::
+(architecture/data-flow.md, SA-1). Keys (standalone Redis, REDIS_URL)::
 
     forecast:{region}:{product}:{h}        JSON ForecastRecord          EX 180  (3 missed 60s cycles)
     forecast_explain:{region}:{product}    JSON SHAP summary (h=5)      EX 180

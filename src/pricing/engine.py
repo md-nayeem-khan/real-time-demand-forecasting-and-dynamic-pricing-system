@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -107,17 +108,62 @@ class FeatureReader(Protocol):
     async def read(self, region_id: str, product_type: str) -> SupplyView: ...
 
 
+class FeatureStoreUnavailable(ConnectionError):
+    pass
+
+
 class OnlineFeatureReader:
-    """Adapter over the (sync, Redis Cluster) OnlineFeatureStore."""
+    """Adapter over the (sync, Redis Cluster) OnlineFeatureStore.
+
+    With a ``factory`` the store is built on first use, not at boot: constructing a RedisCluster
+    client connects to it, and the API must start (degraded: supply factor neutral) while the
+    feature store is down (found by the chaos drill, issue #21). While the cluster is unreachable
+    a failed build is retried at most every ``retry_seconds``, and only one thread tries at a
+    time; every other read fails fast instead of piling up in the thread pool.
+    """
 
     GROUPS = ["supply_realtime", "external"]
 
-    def __init__(self, store, registry):
+    def __init__(
+        self,
+        store,
+        registry,
+        factory: Callable[[], object] | None = None,
+        retry_seconds: float = 5.0,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        if store is None and factory is None:
+            raise ValueError("store or factory required")
         self.store = store
         self.registry = registry
+        self.factory = factory
+        self.retry_seconds = retry_seconds
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._failed_at: float | None = None
+
+    def _get_store(self):
+        if self.store is not None:
+            return self.store
+        if self._failed_at is not None and self.clock() - self._failed_at < self.retry_seconds:
+            raise FeatureStoreUnavailable("feature store unreachable (retrying later)")
+        if not self._lock.acquire(blocking=False):
+            raise FeatureStoreUnavailable("feature store connection in progress")
+        try:
+            if self.store is None:
+                try:
+                    self.store = self.factory()
+                    self._failed_at = None
+                    log.info("feature_store_connected")
+                except Exception:
+                    self._failed_at = self.clock()
+                    raise
+            return self.store
+        finally:
+            self._lock.release()
 
     def _read(self, region_id: str, product_type: str) -> SupplyView:
-        vec = self.store.read(region_id, product_type, self.GROUPS)
+        vec = self._get_store().read(region_id, product_type, self.GROUPS)
         stale = set(vec.stale_groups(self.registry))
         supply = vec.groups.get("supply_realtime")
         external = vec.groups.get("external")

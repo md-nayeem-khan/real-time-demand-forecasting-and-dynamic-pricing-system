@@ -147,7 +147,11 @@ def build_container(s: Settings) -> Container:  # pragma: no cover -- exercised 
     engine = PricingEngine(
         rules,
         forecasts=forecasts,
-        features=OnlineFeatureReader(OnlineFeatureStore(make_redis_client(s), registry), registry),
+        # built lazily: a RedisCluster client connects in its constructor (feature store down at
+        # boot must mean "supply neutral", not "API does not start")
+        features=OnlineFeatureReader(
+            None, registry, factory=lambda: OnlineFeatureStore(make_redis_client(s), registry)
+        ),
         guards=guards,
         surge_state=SurgeStateStore(redis, guards["cache"]),
         neighbors=(

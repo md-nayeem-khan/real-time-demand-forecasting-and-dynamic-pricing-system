@@ -52,6 +52,97 @@ Tokens, scopes and roles are covered in [security/api-security.md](security/api-
 | GET | `/api/v1/privacy/audit/verify` | `audit:read` | Verify the tamper-evident compliance audit chain |
 | GET | `/health`, `/ready`, `/metrics` | none | Liveness, readiness (`ready` / `degraded`, always 200), Prometheus. The gateway does not expose `/ready` or `/metrics` |
 
+## Worked examples
+
+All bodies below are real responses captured from the app (in-process, the unit-test wiring,
+`sg-central` forecast seeded at 2x normal demand). Ids and timestamps will differ.
+
+### 1. Get a token
+
+```bash
+curl -s -X POST localhost:8000/api/v1/auth/token \
+  -d grant_type=client_credentials -d client_id=rider-app-backend \
+  -d client_secret=rider-app-backend-dev-secret
+```
+
+```json
+{"access_token": "<jwt>", "token_type": "Bearer", "expires_in": 900, "refresh_token": "<jwt>",
+ "scope": "events:write forecast:read pricing:explain pricing:read"}
+```
+
+Access tokens live 15 minutes. Refresh with `grant_type=refresh_token&refresh_token=...`
+(refresh tokens rotate: each one works once, and re-using an old one revokes the whole session) instead of re-sending the client secret.
+
+### 2. Price a ride
+
+```bash
+curl -s -X POST localhost:8000/api/v1/pricing/compute -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"region_id":"sg-central","product_type":"standard_ride","explain":true}'
+```
+
+```json
+{
+  "request_id": "d395738b-6be9-437b-9b45-75d5391a056e",
+  "quote_id": "adc740e2-7c85-4714-81ab-4cbad0264961",
+  "region_id": "sg-central", "product_type": "standard_ride",
+  "price": 10.5, "currency": "SGD", "base_price": 8.0, "surge_multiplier": 1.3,
+  "demand_score": 2.0, "confidence": 0.8,
+  "factors": {"demand": 0.9051, "supply": 0.25, "time": 0.0, "event": 0.0, "weather": 0.0},
+  "constraints_applied": ["rate_limit_up"],
+  "valid_until": "2026-12-31T03:28:47.575000Z",
+  "degraded": false, "degraded_reasons": [], "fallback_tier": "fresh_forecast",
+  "model_version": "v1", "rule_version": 1, "experiment_id": null, "variant": null,
+  "cached": false,
+  "explanation": "Price SGD 10.50 = base SGD 8.00 x 1.30 surge (rounded). Drivers: demand above normal (+0.72x); few drivers available for the expected demand (+0.12x). Expected demand is 2.00x normal for this time (forecast confidence 80%). The model suggested 1.85x. Adjustments: price rises are limited to +0.3x per minute. Based on the live demand forecast."
+}
+```
+
+How to read it: the model wanted 1.85x, but `rate_limit_up` (at most +0.3x per minute) held the
+first minute of a surge to 1.30x. Keep `quote_id`: the price is guaranteed until `valid_until`
+(`/pricing/quotes/{quote_id}/confirm`). Keep `request_id`: support uses it with `/pricing/explain`.
+Optional request fields: `user_id` (only used to bucket experiment variants, hashed, never
+priced on), `horizon_minutes` (price for a future pickup: 1, 5, 15, 30 or 60).
+
+### 3. Batch
+
+`POST /api/v1/pricing/batch` with `{"requests": [ ...up to 100 compute bodies... ]}`. Items
+succeed or fail independently; the HTTP status is 200 unless the batch itself is invalid:
+
+```json
+{"results": [
+  {"index": 0, "ok": true,  "result": {"price": 10.5, "...": "..."}, "error": null},
+  {"index": 1, "ok": false, "result": null,
+   "error": {"code": "INVALID_REQUEST", "message": "unknown region 'nowhere'", "request_id": null, "details": null}}
+]}
+```
+
+### 4. Forecast
+
+```bash
+curl -s "localhost:8000/api/v1/forecast/demand?region_id=sg-central&product_type=standard_ride&horizon_minutes=5" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```json
+{"region_id": "sg-central", "product_type": "standard_ride", "horizon_minutes": 5,
+ "demand": 300.0, "lower": 240.0, "upper": 360.0, "confidence": 0.8, "demand_score": 2.0,
+ "model_version": "v1", "computed_at": "2026-12-31T03:26:47.259000Z", "age_seconds": 0.4,
+ "source": "fresh"}
+```
+
+`source: last_known_good` means the refresher missed its last cycles; `age_seconds` says how
+old the numbers are. `/forecast/multi-horizon` returns all five horizons plus `missing_horizons`.
+
+### 5. Errors (real bodies)
+
+```json
+{"error": {"code": "UNAUTHORIZED", "message": "missing bearer token", "request_id": "20bddf90de564492a2fa37be31aa4f12"}}
+{"error": {"code": "FORBIDDEN", "message": "missing scope 'rules:read'", "request_id": "54a3a4f4ca9b47be9b296eeab731d0a0"}}
+{"error": {"code": "VALIDATION_ERROR", "message": "request validation failed", "request_id": "3242b90c49ab49138befe22bf4b7ddcf",
+           "details": [{"loc": ["body", "colour"], "msg": "Extra inputs are not permitted", "type": "extra_forbidden"}]}}
+```
+
 ## Responses
 
 **A degraded price is not an error.** When a dependency is down, the engine falls back
@@ -108,3 +199,35 @@ Every non-2xx body has the same shape:
 
 Buckets live in Redis so the limits hold across replicas. If Redis is down, each pod falls back to
 in-memory buckets, so the limits become per pod.
+
+## Client guide: retries, timeouts, idempotency
+
+| Response | Retry? | How |
+|---|---|---|
+| 2xx with `degraded: true` | No | It is a valid price. Show it; log `degraded_reasons` if you track quality |
+| 401 | Once | Refresh the token, retry the same request once |
+| 429 | Yes | Wait `Retry-After` seconds (never less), then retry with jitter |
+| 503 | Yes | Wait `Retry-After`; at most 3 attempts, exponential backoff with full jitter |
+| 500, network error, timeout | Yes, for reads and `/pricing/compute` | Same backoff. Compute is side-effect free apart from issuing a new quote, so a retry is safe |
+| 400, 403, 404, 409, 413, 422 | No | Fix the request. 409 on PATCH: re-read the resource, re-apply, send the new `expected_version` |
+
+* **Timeouts.** The P99 target is 50 ms inside the cluster; set a client timeout of ~300 ms for
+  `/pricing/compute` and treat a timeout like a 503. Do not set it below 100 ms: a cold pod or
+  a GC pause would turn into a retry storm.
+* **Budget your retries.** Never retry more than 10 % of your own traffic (a token bucket in
+  the client): when the service is struggling, retries are what tip it over.
+* **Idempotency.** Admin writes are protected by `expected_version` (optimistic locking), not
+  by idempotency keys: replaying a PATCH with a stale version is a harmless 409. Experiment
+  events are de-duplicated per `(quote_id, event)`, so re-sending one returns
+  `{"recorded": false, "duplicate": true}`.
+* **Correlate.** Send your own `X-Request-ID` (alphanumeric and dashes, at most 64 characters); it
+  shows up in our logs and traces, so support can find your call.
+
+## Tooling
+
+* **OpenAPI.** `curl localhost:8000/openapi.json > openapi.json`, then generate a client with
+  any OpenAPI generator. The spec is the contract: `tests/unit/test_pricing_api.py` checks that every endpoint is
+  in it and that the error codes above are what the code returns.
+* **Postman / Insomnia.** Import `/openapi.json` directly.
+* **Ingestion API** (events into Kafka, a separate service on :8001) is documented in
+  [ingestion.md](ingestion.md).

@@ -4,7 +4,7 @@ Everything runs from Docker Compose **profiles**, so a laptop only starts what i
 The stack is memory-hungry: `core + streaming + features + apps` fits in about 4 GB of Docker
 memory; the full stack (`make up-all`) wants about 10 GB.
 
-> The README's *Quick Start* predates the implementation. The commands below are the tested ones.
+> New to the codebase? [onboarding.md](onboarding.md) has the reading list, coding standards and PR process.
 
 ## Prerequisites
 Docker (Compose v2), Python 3.11+ and `make` (on Windows, Git Bash or WSL; every target is a

@@ -3,6 +3,7 @@ real (tiny) XGBoost -> ONNX model: integrity checks, LRU with pinning, TreeSHAP,
 
 import json
 import shutil
+from dataclasses import replace
 
 import grpc
 import numpy as np
@@ -27,6 +28,7 @@ from src.inference.rollout import MemoryRolloutStore, RolloutController
 from src.inference.server import InferenceServicer
 from src.ml.training.xgb_trainer import BASE_PARAMS, MultiHorizonModel
 from src.monitoring.reference import ALL_REGIONS
+from src.resilience.policies import Guards, default_policies
 
 FEATS = [f"f{i}" for i in range(6)]
 HORIZONS = (1, 5, 15)
@@ -141,7 +143,12 @@ async def served(registry):
 
 async def test_predict_over_grpc_with_explanation(served):
     stub, target, row = served
-    client = InferenceClient(target)
+    # The production budget (50 ms, x10 with explain) is a latency SLO, not a correctness
+    # property: a cold TreeSHAP call late in a long serial test run can exceed it.
+    guards = Guards(
+        {"ml_inference": replace(default_policies()["ml_inference"], timeout=5.0, retry=None)}
+    )
+    client = InferenceClient(target, guards=guards)
     r = await client.predict("a", "ride", row, explain=True)
     assert r.model_version == "v1" and r.variant == "champion"
     assert [f.horizon_minutes for f in r.forecasts] == list(HORIZONS)

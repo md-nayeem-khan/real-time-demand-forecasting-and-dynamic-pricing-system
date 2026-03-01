@@ -1,38 +1,66 @@
-# Production routing. PagerDuty Events API v2 integration keys are read from a FILE so the secret
-# never lives in git (k8s: mounted Secret; compose: materialised from $PAGERDUTY_ROUTING_KEY).
+# Production routing (issue #24). One PagerDuty service per owning team (the `team` label on every
+# alert), provisioned by deployments/pagerduty (Terraform), which also defines who is on call and
+# how incidents escalate. Integration keys are read from FILES so no secret lives in git:
+#   compose     the entrypoint writes /tmp/pagerduty-<team> from PAGERDUTY_ROUTING_KEY[_<TEAM>]
+#   kubernetes  mount the `alertmanager-pagerduty` Secret (keys = team names) at /tmp
+#
+# Severity drives urgency: critical -> high urgency (pages now, any hour); warning -> low urgency
+# (no phone call; handled in business hours). The PagerDuty services use severity_based urgency.
 global:
   resolve_timeout: 5m
 
 route:
-  receiver: pagerduty-warning
+  receiver: pagerduty-platform          # unlabelled alerts land with the platform team
   group_by: [alertname, service, region_id]
   group_wait: 30s
   group_interval: 5m
   repeat_interval: 4h
   routes:
+    # Severity first (timing is inherited by child routes, not by siblings), then the owning team.
     - matchers: [severity="critical"]
-      receiver: pagerduty-critical
       group_wait: 10s
       repeat_interval: 1h
+      routes: &teams
+        - { matchers: [team="platform"],    receiver: pagerduty-platform }
+        - { matchers: [team="pricing"],     receiver: pagerduty-pricing }
+        - { matchers: [team="streaming"],   receiver: pagerduty-streaming }
+        - { matchers: [team="data"],        receiver: pagerduty-data }
+        - { matchers: [team="ml-platform"], receiver: pagerduty-ml-platform }
+        - { matchers: [team="security"],    receiver: pagerduty-security }
+    - matchers: [severity="warning"]
+      routes: *teams
 
 receivers:
-  - name: pagerduty-critical
+  - name: pagerduty-platform
     pagerduty_configs:
-      - routing_key_file: /tmp/pagerduty_key
-        severity: critical
+      - &pd
+        routing_key_file: /tmp/pagerduty-platform
+        severity: '{{ if eq .CommonLabels.severity "critical" }}critical{{ else }}warning{{ end }}'
         description: "{{ .CommonAnnotations.summary }}"
+        client: Alertmanager
         details:
           alertname: "{{ .GroupLabels.alertname }}"
           service: "{{ .GroupLabels.service }}"
+          region_id: "{{ .GroupLabels.region_id }}"
           runbook: "{{ .CommonAnnotations.runbook }}"
-  - name: pagerduty-warning
-    pagerduty_configs:
-      - routing_key_file: /tmp/pagerduty_key
-        severity: warning
-        description: "{{ .CommonAnnotations.summary }}"
+          firing: "{{ .Alerts.Firing | len }}"
+  - name: pagerduty-pricing
+    pagerduty_configs: [{ <<: *pd, routing_key_file: /tmp/pagerduty-pricing }]
+  - name: pagerduty-streaming
+    pagerduty_configs: [{ <<: *pd, routing_key_file: /tmp/pagerduty-streaming }]
+  - name: pagerduty-data
+    pagerduty_configs: [{ <<: *pd, routing_key_file: /tmp/pagerduty-data }]
+  - name: pagerduty-ml-platform
+    pagerduty_configs: [{ <<: *pd, routing_key_file: /tmp/pagerduty-ml-platform }]
+  - name: pagerduty-security
+    pagerduty_configs: [{ <<: *pd, routing_key_file: /tmp/pagerduty-security }]
 
 # A critical alert makes the matching warning redundant noise.
 inhibit_rules:
   - source_matchers: [severity="critical"]
     target_matchers: [severity="warning"]
     equal: [alertname, service]
+  # A dead scrape target explains everything else that service alerts on.
+  - source_matchers: [alertname="TargetDown"]
+    target_matchers: [severity="warning"]
+    equal: [job]

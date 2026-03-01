@@ -23,8 +23,11 @@ GREEN, YELLOW, RED = "green", "yellow", "red"
 
 
 class Dash:
-    def __init__(self, uid: str, title: str, tags: list[str], refresh: str = "15s") -> None:
+    def __init__(
+        self, uid: str, title: str, tags: list[str], refresh: str = "15s", time_from: str = "now-1h"
+    ) -> None:
         self.uid, self.title, self.tags, self.refresh = uid, title, tags, refresh
+        self.time_from = time_from
         self.panels: list[dict] = []
         self._id = 0
         self._x = 0
@@ -152,6 +155,25 @@ class Dash:
             ds=CH,
         )
 
+    def stat_sql(self, title, sql, unit="short", w=6, h=4, thresholds=None, desc=""):
+        """Single-value ClickHouse panel; ``sql`` returns one row with one numeric column."""
+        self._panel(
+            "stat",
+            title,
+            [{"rawSql": sql, "format": 1, "queryType": "sql"}],
+            w,
+            h,
+            unit,
+            thresholds,
+            desc,
+            ds=CH,
+            options={
+                "reduceOptions": {"calcs": ["lastNotNull"]},
+                "colorMode": "value",
+                "graphMode": "none",
+            },
+        )
+
     def timeseries_sql(self, title, sql, w=12, h=8, unit="short"):
         self._panel(
             "timeseries",
@@ -192,7 +214,7 @@ class Dash:
             "version": 1,
             "editable": False,
             "refresh": self.refresh,
-            "time": {"from": "now-1h", "to": "now"},
+            "time": {"from": self.time_from, "to": "now"},
             "graphTooltip": 1,
             "panels": self.panels,
             "templating": {"list": self.templating},
@@ -634,8 +656,10 @@ def business() -> Dash:
         "Events per hour by type",
         "SELECT hour AS time, 'searches' AS metric, sum(searches) AS value FROM demand_hourly "
         "WHERE $__timeFilter(hour) GROUP BY hour "
-        "UNION ALL SELECT hour, 'bookings', sum(bookings) FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour "
-        "UNION ALL SELECT hour, 'cancels', sum(cancels) FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour "
+        "UNION ALL SELECT hour AS time, 'bookings' AS metric, sum(bookings) AS value FROM demand_hourly "
+        "WHERE $__timeFilter(hour) GROUP BY hour "
+        "UNION ALL SELECT hour AS time, 'cancels' AS metric, sum(cancels) AS value FROM demand_hourly "
+        "WHERE $__timeFilter(hour) GROUP BY hour "
         "ORDER BY time",
         w=24,
     )
@@ -884,6 +908,182 @@ def data_stores() -> Dash:
     return d
 
 
+# KPI window for the executive stats: the dashboard's selected range, compared with the range
+# just before it of the same length.
+_KPIS = "business_kpis_hourly WHERE $__timeFilter(hour)"
+_PREV = "business_kpis_hourly WHERE hour >= $__fromTime - ($__toTime - $__fromTime) AND hour < $__fromTime"
+
+
+def executive() -> Dash:
+    """Issue #25: the numbers leadership asks for, from ClickHouse business_kpis_hourly
+    (migration 007) plus experiment and cost series from Prometheus."""
+    d = Dash("executive", "Executive: revenue, conversion, pricing, cost", ["business", "executive"],
+             refresh="5m", time_from="now-7d")  # fmt: skip
+    d.row("Headline (selected range)")
+    d.stat_sql("Revenue (USD)", f"SELECT sum(revenue_usd) FROM {_KPIS}", "currencyUSD")
+    d.stat_sql(
+        "Revenue vs previous period",
+        f"SELECT (SELECT sum(revenue_usd) FROM {_KPIS}) / nullIf((SELECT sum(revenue_usd) FROM {_PREV}), 0) - 1",
+        "percentunit",
+        thresholds=[(None, RED), (0, GREEN)],
+    )
+    d.stat_sql(
+        "Conversion (bookings / searches)",
+        f"SELECT sum(bookings) / greatest(sum(searches), 1) FROM {_KPIS}",
+        "percentunit",
+    )
+    d.stat_sql(
+        "Average quoted price (USD)",
+        f"SELECT sum(avg_price_usd * price_quotes) / greatest(sum(price_quotes), 1) FROM {_KPIS}",
+        "currencyUSD",
+    )
+    d.stat_sql("Bookings", f"SELECT sum(bookings) FROM {_KPIS}")
+    d.stat_sql(
+        "Surge minutes (>= 1.5x)",
+        f"SELECT sum(surge_minutes) FROM {_KPIS}",
+        desc="Minutes in which a region quoted at >= 1.5x, summed over regions and products.",
+    )
+    d.stat_sql(
+        "Average surge multiplier",
+        f"SELECT sum(avg_multiplier * price_quotes) / greatest(sum(price_quotes), 1) FROM {_KPIS}",
+        "none",
+        thresholds=[(None, GREEN), (1.5, YELLOW), (2.0, RED)],
+    )
+    d.stat_sql(
+        "Degraded-price share",
+        f"SELECT sum(degraded_share * price_quotes) / greatest(sum(price_quotes), 1) FROM {_KPIS}",
+        "percentunit",
+        thresholds=[(None, GREEN), (0.01, YELLOW), (0.05, RED)],
+    )
+    d.row("Trends")
+    d.timeseries_sql(
+        "Revenue per day (USD) by region",
+        "SELECT toStartOfDay(hour) AS time, region_id AS metric, sum(revenue_usd) AS value "
+        "FROM business_kpis_hourly WHERE $__timeFilter(hour) GROUP BY time, region_id ORDER BY time",
+        unit="currencyUSD",
+    )
+    d.timeseries_sql(
+        "Conversion and average multiplier per hour",
+        "SELECT hour AS time, 'conversion' AS metric, sum(bookings) / greatest(sum(searches), 1) AS value "
+        "FROM business_kpis_hourly WHERE $__timeFilter(hour) GROUP BY hour "
+        "UNION ALL SELECT hour AS time, 'avg multiplier' AS metric, "
+        "sum(avg_multiplier * price_quotes) / greatest(sum(price_quotes), 1) AS value "
+        "FROM business_kpis_hourly WHERE $__timeFilter(hour) GROUP BY hour ORDER BY time",
+    )
+    d.timeseries_sql(
+        "Surge minutes per hour by region",
+        "SELECT hour AS time, region_id AS metric, sum(surge_minutes) AS value "
+        "FROM business_kpis_hourly WHERE $__timeFilter(hour) GROUP BY hour, region_id ORDER BY time",
+        w=24,
+    )
+    d.row("Regional performance")
+    d.table_sql(
+        "Regions (selected range)",
+        # display-name aliases: an alias equal to a column name would shadow it in the other aggregates
+        "SELECT region_id AS `Region`, round(sum(revenue_usd), 2) AS `Revenue USD`, sum(bookings) AS `Bookings`, "
+        "round(sum(bookings) / greatest(sum(searches), 1), 4) AS `Conversion`, "
+        "round(sum(avg_price_usd * price_quotes) / greatest(sum(price_quotes), 1), 2) AS `Avg price USD`, "
+        "round(sum(avg_multiplier * price_quotes) / greatest(sum(price_quotes), 1), 3) AS `Avg multiplier`, "
+        "max(max_multiplier) AS `Max multiplier`, sum(surge_minutes) AS `Surge minutes` "
+        f"FROM {_KPIS} GROUP BY region_id ORDER BY `Revenue USD` DESC",
+        w=24,
+    )
+    d.row("A/B experiments (Prometheus)")
+    d.timeseries(
+        "Conversion rate by arm",
+        [(
+            'sum by (experiment, variant) (increase(experiment_events_total{event="conversion"}[$__range]))'
+            ' / clamp_min(sum by (experiment, variant) (increase(experiment_events_total{event="exposure"}[$__range])), 1)',
+            "{{experiment}} / {{variant}}",
+        )],
+        "percentunit",
+        desc="Cumulative over the selected range. Significance: GET /v1/experiments/{id}/report.",
+    )  # fmt: skip
+    d.timeseries(
+        "Revenue per exposure by arm",
+        [(
+            "sum by (experiment, variant) (increase(experiment_revenue_total[$__range]))"
+            ' / clamp_min(sum by (experiment, variant) (increase(experiment_events_total{event="exposure"}[$__range])), 1)',
+            "{{experiment}} / {{variant}}",
+        )],
+        "currencyUSD",
+    )  # fmt: skip
+    d.row("Cost (request-based estimate, config/finops/cost_model.yaml)")
+    d.stat("Projected month (USD)", "sum(cost:monthly_projected_usd:sum_by_team)", "currencyUSD")
+    d.stat("Cost per 1M prices (USD)", "cost:usd_per_million_prices", "currencyUSD")
+    d.stat(
+        "Highest budget use",
+        "max(cost:budget_used:ratio)",
+        "percentunit",
+        thresholds=[(None, GREEN), (0.8, YELLOW), (1.0, RED)],
+    )
+    d.stat("Hourly burn (USD)", "sum(cost:hourly_usd:sum_by_team)", "currencyUSD")
+    d.timeseries(
+        "Budget used by team (projected month / budget)",
+        [("cost:budget_used:ratio", "{{team}}")],
+        "percentunit",
+        threshold=1.0,
+        w=24,
+    )
+    return d
+
+
+def sla() -> Dash:
+    """Issue #24: the SLA as contracted (config/ops/sla.yaml), 30-day rolling."""
+    d = Dash("sla", "SLA: availability, latency, freshness", ["sla", "ops"], refresh="1m",
+             time_from="now-30d")  # fmt: skip
+    d.row("30-day rolling vs target")
+    d.stat(
+        "Pricing availability (target 99.9 %)",
+        'sla:availability:ratio_rate30d{service="pricing-api"}',
+        "percentunit",
+        thresholds=[(None, RED), (0.999, GREEN)],
+    )
+    d.stat(
+        "Pricing P99 (target 50 ms)",
+        'sla:latency_p99:seconds_30d{service="pricing-api"}',
+        "s",
+        thresholds=[(None, GREEN), (0.05, RED)],
+    )
+    d.stat(
+        "Data freshness good minutes (target 99.5 %)",
+        "sla:freshness_good:ratio_30d",
+        "percentunit",
+        thresholds=[(None, RED), (0.995, GREEN)],
+    )
+    d.stat(
+        "Pricing error budget left",
+        'sla:availability_error_budget:remaining_30d{service="pricing-api"}',
+        "percentunit",
+        thresholds=[(None, RED), (0.25, YELLOW), (0.5, GREEN)],
+    )
+    d.row("Burn")
+    d.timeseries(
+        "Availability (5m) by service",
+        [("sla:availability:ratio_rate5m", "{{service}}")],
+        "percentunit",
+        threshold=0.999,
+    )
+    d.timeseries(
+        "Requests within 50 ms (5m) by service",
+        [("sla:latency_good:ratio_rate5m", "{{service}}")],
+        "percentunit",
+        threshold=0.99,
+    )
+    d.timeseries(
+        "Error budget remaining (30d) by service",
+        [("sla:availability_error_budget:remaining_30d", "{{service}}")],
+        "percentunit",
+        threshold=0.25,
+    )
+    d.timeseries(
+        "Real-time features fresh (1 = all within budget)",
+        [("sla:freshness_good:bool", "fresh")],
+        threshold=1,
+    )
+    return d
+
+
 DASHBOARDS = {
     "api-overview": api_overview,
     "kafka": kafka,
@@ -892,6 +1092,8 @@ DASHBOARDS = {
     "business": business,
     "pricing": pricing,
     "data-stores": data_stores,
+    "executive": executive,
+    "sla": sla,
 }
 
 

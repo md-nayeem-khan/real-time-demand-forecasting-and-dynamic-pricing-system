@@ -1,0 +1,17 @@
+# LitmusChaos drill for the pricing system (issue #21). Prerequisites in the cluster:
+#   helm install chaos litmuschaos/litmus-core -n litmus --create-namespace     (operator + CRDs)
+#   kubectl apply -f https://hub.litmuschaos.io/api/chaos/3.16.0?file=faults/kubernetes/experiments.yaml -n pricing
+#   (and -n streaming for the broker experiment)
+# Then: kubectl apply -k deployments/kubernetes/chaos   -- or one engine at a time, which is what
+# .github/workflows/chaos.yml does, waiting for each ChaosResult verdict before the next.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rbac.yaml
+  - pod-delete-pricing-api.yaml
+  - pod-delete-kafka-broker.yaml
+  - network-latency-redis.yaml
+  - network-loss-redis.yaml
+  - network-loss-postgres.yaml
+  - cpu-hog-pricing-api.yaml
+  - memory-hog-pricing-api.yaml

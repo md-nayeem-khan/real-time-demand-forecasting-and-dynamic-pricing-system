@@ -1,0 +1,71 @@
+# Cost monitoring (issue #25): estimated spend per owning team from what the pods REQUEST (what
+# the scheduler reserves and the cloud bills), using config/finops/cost_model.yaml unit prices.
+#
+# Needs kube-state-metrics with the cost labels allow-listed, so kube_pod_labels carries them:
+#   --metric-labels-allowlist=pods=[pricing-system/team,pricing-system/cost-center]
+# (Prometheus sanitises them to label_pricing_system_team / label_pricing_system_cost_center.)
+groups:
+  - name: cost
+    interval: 5m
+    rules:
+      - record: cost:cpu_request_cores:sum_by_team
+        expr: |
+          label_replace(
+            sum by (label_pricing_system_team) (
+              kube_pod_container_resource_requests{resource="cpu"}
+                * on (namespace, pod) group_left (label_pricing_system_team)
+              max by (namespace, pod, label_pricing_system_team) (kube_pod_labels{label_pricing_system_team!=""})
+            ),
+            "team", "$1", "label_pricing_system_team", "(.*)")
+      - record: cost:memory_request_gib:sum_by_team
+        expr: |
+          label_replace(
+            sum by (label_pricing_system_team) (
+              kube_pod_container_resource_requests{resource="memory"}
+                * on (namespace, pod) group_left (label_pricing_system_team)
+              max by (namespace, pod, label_pricing_system_team) (kube_pod_labels{label_pricing_system_team!=""})
+            ) / 1073741824,
+            "team", "$1", "label_pricing_system_team", "(.*)")
+      # USD per hour (unit prices: cpu_core 0.0240, memory_gib 0.0032). Summed through `or` with a
+      # distinguishing label rather than `cpu + memory`, which would drop a team missing either side.
+      - record: cost:hourly_usd:sum_by_team
+        expr: |
+          sum by (team) (
+            label_replace(cost:cpu_request_cores:sum_by_team * 0.0240, "resource", "cpu", "", "")
+              or label_replace(cost:memory_request_gib:sum_by_team * 0.0032, "resource", "memory", "", "")
+          )
+      # Projected month at the current average rate over the last day (730 h / month)
+      - record: cost:monthly_projected_usd:sum_by_team
+        expr: avg_over_time(cost:hourly_usd:sum_by_team[1d]) * 730
+      - record: cost:monthly_budget_usd
+        expr: |
+          label_replace(vector(1500), "team", "platform", "", "")
+            or label_replace(vector(3000), "team", "pricing", "", "")
+            or label_replace(vector(2500), "team", "data", "", "")
+            or label_replace(vector(2000), "team", "ml-platform", "", "")
+            or label_replace(vector(2500), "team", "streaming", "", "")
+            or label_replace(vector(300), "team", "security", "", "")
+      - record: cost:budget_used:ratio
+        expr: cost:monthly_projected_usd:sum_by_team / on (team) cost:monthly_budget_usd
+      # Unit economics: what one million served prices cost in pricing-team compute
+      - record: cost:usd_per_million_prices
+        expr: |
+          sum(cost:hourly_usd:sum_by_team{team="pricing"})
+            / clamp_min(sum(rate(pricing_decisions_total[1h])) * 3600 / 1e6, 1e-9)
+
+  - name: cost-alerts
+    rules:
+      - alert: CostBudgetForecastHigh
+        expr: cost:budget_used:ratio > 0.8
+        for: 6h
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.team }} is projected at {{ $value | humanizePercentage }} of its monthly compute budget"
+          runbook: docs/finops.md
+      - alert: CostBudgetExceeded
+        expr: cost:budget_used:ratio > 1.0
+        for: 6h
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.team }} projected compute spend exceeds its monthly budget ({{ $value | humanizePercentage }})"
+          runbook: docs/finops.md

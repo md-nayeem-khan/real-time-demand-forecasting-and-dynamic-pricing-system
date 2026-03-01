@@ -1,0 +1,2 @@
+alert_emails = ["finops@example.com", "pricing-leads@example.com"]
+# team_budgets_usd = { pricing = 3500, ... }   # defaults mirror config/finops/cost_model.yaml

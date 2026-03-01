@@ -1,0 +1,89 @@
+# Chaos experiment catalogue (issue #21). Run by `python -m src.chaos.runner` against the Compose
+# stack (`make chaos-up`); the Kubernetes equivalents are LitmusChaos ChaosEngines in
+# deployments/kubernetes/chaos/. docs/chaos-engineering.md explains each scenario and its recovery.
+#
+# Hypotheses are about what the CUSTOMER sees: the pricing API keeps answering (degraded is fine,
+# 5xx is not), and every fault is recovered from in < 10 minutes without losing an acknowledged
+# event. `max_error_rate` / `max_p99_ms` apply to the window while the fault is active.
+#
+# Locally every service is a single container, so killing the pricing API is an outage until it
+# restarts: that experiment asserts recovery only. On Kubernetes (3+ replicas, PDB) the same
+# pod-delete must not raise the error rate at all (see the Litmus probes).
+
+defaults:
+  baseline_seconds: 20        # steady state before the fault
+  stable_seconds: 10          # healthy this long in a row = recovered
+  cooldown_seconds: 10        # between experiments
+  rate_per_second: 10         # synthetic pricing load (below the 1000/min per-client limit)
+  ledger_rate: 20             # events/s for the zero-data-loss ledger
+  client_id: rider-app-backend
+  ops_client_id: oncall-ops   # reads breaker state from /api/v1/admin/resilience
+
+experiments:
+  # ---------------------------------------------------------------- random pod kills
+  - name: pricing-api-kill
+    description: SIGKILL the pricing API; the restart policy (Kubernetes - the ReplicaSet) brings it back
+    requires: [core, pricing, chaos]
+    fault: { kind: container_kill, service: pricing-api }
+    hold_seconds: 5
+    hypothesis: { max_recovery_seconds: 600 }
+
+  - name: kafka-broker-kill
+    description: SIGKILL one of three Redpanda brokers while events are ingested (RF=3, min ISR 2)
+    requires: [core, streaming, apps, pricing, chaos]
+    fault: { kind: container_kill, service: redpanda-1 }
+    hold_seconds: 60
+    ledger: true
+    hypothesis: { max_recovery_seconds: 600, zero_data_loss: true }
+
+  # ---------------------------------------------------------------- network latency
+  - name: redis-latency
+    description: +200 ms on every Redis reply (10 ms request-path budget -> breaker opens, fallback ladder serves)
+    requires: [core, pricing, chaos]
+    fault: { kind: network_latency, proxy: redis, latency_ms: 200, jitter_ms: 50 }
+    hold_seconds: 60
+    hypothesis: { max_error_rate: 0.01, max_p99_ms: 250, max_recovery_seconds: 600 }
+
+  - name: postgres-latency
+    description: +800 ms on PostgreSQL (rule refresh exceeds its 500 ms timeout; requests use the in-pod rule cache)
+    requires: [core, pricing, chaos]
+    fault: { kind: network_latency, proxy: postgres, latency_ms: 800 }
+    hold_seconds: 60
+    hypothesis: { max_error_rate: 0.01, max_p99_ms: 250, max_recovery_seconds: 600 }
+
+  # ---------------------------------------------------------------- dependency failures
+  - name: redis-down
+    description: Redis refuses connections (forecast store, L2 cache, quotes, rate limits)
+    requires: [core, pricing, chaos]
+    fault: { kind: dependency_down, proxy: redis }
+    hold_seconds: 60
+    hypothesis: { max_error_rate: 0.01, max_p99_ms: 250, max_recovery_seconds: 600 }
+
+  - name: postgres-down
+    description: PostgreSQL refuses connections (rules, experiments)
+    requires: [core, pricing, chaos]
+    fault: { kind: dependency_down, proxy: postgres }
+    hold_seconds: 60
+    hypothesis: { max_error_rate: 0.01, max_p99_ms: 250, max_recovery_seconds: 600 }
+
+  - name: redis-hang
+    description: Redis frozen (accepts TCP, never answers) - timeouts, not fast failures
+    requires: [core, pricing, chaos]
+    fault: { kind: dependency_hang, service: redis }
+    hold_seconds: 45
+    hypothesis: { max_error_rate: 0.01, max_p99_ms: 250, max_recovery_seconds: 600 }
+
+  # ---------------------------------------------------------------- resource exhaustion
+  - name: pricing-api-cpu-hog
+    description: 2 busy-loop processes inside the pricing API container
+    requires: [core, pricing, chaos]
+    fault: { kind: cpu_hog, service: pricing-api, workers: 2, seconds: 90 }
+    hold_seconds: 60
+    hypothesis: { max_error_rate: 0.01, max_recovery_seconds: 600 }
+
+  - name: pricing-api-memory-hog
+    description: allocate 200 MB of the 384 MB container limit inside the pricing API
+    requires: [core, pricing, chaos]
+    fault: { kind: memory_hog, service: pricing-api, megabytes: 200, seconds: 90 }
+    hold_seconds: 60
+    hypothesis: { max_error_rate: 0.01, max_recovery_seconds: 600 }

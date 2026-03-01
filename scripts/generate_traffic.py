@@ -3,8 +3,11 @@
     python -m scripts.generate_traffic --url http://localhost:8001 --duration 300 --speed 1
 
 Per region: booking/search/view/cancel events following a day/evening demand curve with noise,
-driver heartbeats (available/busy), and periodic weather updates. Pure `generate_batch` is
-unit-tested; `main` just posts it once a second.
+driver heartbeats (available/busy), and periodic weather updates. Bookings carry the confirmed
+fare (``metadata.amount`` / ``metadata.currency``) as a booking service would: the base price from
+config/pricing/default_rules.yaml times a demand-driven multiplier. The BI revenue rollups
+(ClickHouse ``revenue_hourly``, issue #25) read it. Pure `generate_batch` is unit-tested; `main`
+just posts it once a second.
 """
 
 from __future__ import annotations
@@ -17,14 +20,41 @@ import uuid
 from datetime import UTC, datetime
 
 import httpx
+import yaml
 
 from src.features.regions import load_region_rows
 from src.ml.data.synthetic import demand_multiplier
 
+FARES_FILE = "config/pricing/default_rules.yaml"
+
+
+def load_fares(path: str = FARES_FILE) -> dict[str, tuple[float, str]]:
+    """region_id -> (base price, currency)."""
+    with open(path, encoding="utf-8") as f:
+        doc = yaml.safe_load(f)
+    d = doc["default"]
+    out = {}
+    for rid, r in (doc.get("regions") or {}).items():
+        out[rid] = (float(r.get("base_price", d["base_price"])), r.get("currency", d["currency"]))
+    out["_default"] = (float(d["base_price"]), d["currency"])
+    return out
+
+
+def fare(rng: random.Random, base: float, local_hour: float) -> float:
+    """Booked price: busier hours book at a higher multiplier (1.0x - 2.0x), rounded to 0.25."""
+    m = min(2.0, max(1.0, 0.8 + 0.45 * demand_multiplier(local_hour) + rng.gauss(0, 0.1)))
+    return round(base * m * 4) / 4
+
 
 def generate_batch(
-    rng: random.Random, now: datetime, regions: list[dict], drivers: dict, speed: float = 1.0
+    rng: random.Random,
+    now: datetime,
+    regions: list[dict],
+    drivers: dict,
+    speed: float = 1.0,
+    fares: dict[str, tuple[float, str]] | None = None,
 ) -> list[dict]:
+    fares = fares if fares is not None else load_fares()
     events: list[dict] = []
     ts = now.isoformat()
     for r in regions:
@@ -32,6 +62,7 @@ def generate_batch(
         local_hour = (now.hour + now.minute / 60 + _utc_offset(r)) % 24
         per_sec = r["base_demand"] / 60.0 * demand_multiplier(local_hour) * speed
         n_book = _poisson(rng, per_sec)
+        base, currency = fares.get(rid, fares.get("_default", (6.0, "USD")))
         for _ in range(n_book):
             events.append(
                 {
@@ -40,6 +71,7 @@ def generate_batch(
                     "user_id": f"u{rng.randrange(50_000)}",
                     "timestamp": ts,
                     "idempotency_key": uuid.uuid4().hex,
+                    "metadata": {"amount": fare(rng, base, local_hour), "currency": currency},
                 }
             )
             if rng.random() < 0.08:
@@ -117,12 +149,13 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     rng, regions, drivers = random.Random(args.seed), load_region_rows(), {}
+    fares = load_fares()
     sent = rejected = 0
     with httpx.Client(base_url=args.url, timeout=10) as http:
         end = time.time() + args.duration
         while time.time() < end:
             tick = time.time()
-            events = generate_batch(rng, datetime.now(UTC), regions, drivers, args.speed)
+            events = generate_batch(rng, datetime.now(UTC), regions, drivers, args.speed, fares)
             for i in range(0, len(events), args.batch_size):
                 r = http.post(
                     "/api/v1/events/batch", json={"events": events[i : i + args.batch_size]}

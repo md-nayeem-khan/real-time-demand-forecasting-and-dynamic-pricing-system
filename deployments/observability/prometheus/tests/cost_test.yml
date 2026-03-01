@@ -1,0 +1,65 @@
+# promtool unit tests for rules/cost.yml (CI: promtool test rules tests/*.yml)
+rule_files:
+  - ../rules/cost.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      # pricing team: one pod requesting 2 cores / 4 GiB; a pod without the team label is ignored
+      - series: 'kube_pod_container_resource_requests{namespace="pricing",pod="api-1",container="api",resource="cpu"}'
+        values: "2x180"
+      - series: 'kube_pod_container_resource_requests{namespace="pricing",pod="api-1",container="api",resource="memory"}'
+        values: "4294967296x180"
+      - series: 'kube_pod_labels{namespace="pricing",pod="api-1",label_pricing_system_team="pricing"}'
+        values: "1x180"
+      - series: 'kube_pod_container_resource_requests{namespace="pricing",pod="untagged",container="x",resource="cpu"}'
+        values: "8x180"
+      # 1000 prices per minute
+      - series: 'pricing_decisions_total{region_id="sg"}'
+        values: "0+1000x180"
+    promql_expr_test:
+      - expr: cost:cpu_request_cores:sum_by_team
+        eval_time: 2h
+        exp_samples:
+          - labels: 'cost:cpu_request_cores:sum_by_team{team="pricing",label_pricing_system_team="pricing"}'
+            value: 2
+      - expr: cost:hourly_usd:sum_by_team
+        eval_time: 2h
+        exp_samples:   # 2 x 0.024 + 4 x 0.0032
+          - labels: 'cost:hourly_usd:sum_by_team{team="pricing"}'
+            value: 0.0608
+      - expr: cost:monthly_projected_usd:sum_by_team
+        eval_time: 2h
+        exp_samples:
+          - labels: 'cost:monthly_projected_usd:sum_by_team{team="pricing"}'
+            value: 44.384
+      - expr: cost:budget_used:ratio
+        eval_time: 2h
+        exp_samples:   # 44.384 / 3000
+          - labels: 'cost:budget_used:ratio{team="pricing"}'
+            value: 0.014794666666666666
+      - expr: cost:usd_per_million_prices
+        eval_time: 2h
+        exp_samples:   # 0.0608 $/h / 0.06 M prices/h
+          - labels: 'cost:usd_per_million_prices'
+            value: 1.0133333333333332
+    alert_rule_test:
+      - alertname: CostBudgetForecastHigh
+        eval_time: 2h
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # security team over budget: 20 cores -> 20 x 0.024 x 730 = 350.4 > 300
+      - series: 'kube_pod_container_resource_requests{namespace="pricing",pod="waf-1",container="waf",resource="cpu"}'
+        values: "20x1500"
+      - series: 'kube_pod_labels{namespace="pricing",pod="waf-1",label_pricing_system_team="security"}'
+        values: "1x1500"
+    alert_rule_test:
+      - alertname: CostBudgetExceeded
+        eval_time: 1d
+        exp_alerts:
+          - exp_labels: { severity: warning, team: security }
+            exp_annotations:
+              summary: "security projected compute spend exceeds its monthly budget (116.8%)"
+              runbook: docs/finops.md

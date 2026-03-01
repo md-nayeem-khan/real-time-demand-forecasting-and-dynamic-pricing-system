@@ -59,7 +59,7 @@
           },
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "SELECT hour AS time, 'searches' AS metric, sum(searches) AS value FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour UNION ALL SELECT hour, 'bookings', sum(bookings) FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour UNION ALL SELECT hour, 'cancels', sum(cancels) FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour ORDER BY time",
+          "rawSql": "SELECT hour AS time, 'searches' AS metric, sum(searches) AS value FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour UNION ALL SELECT hour AS time, 'bookings' AS metric, sum(bookings) AS value FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour UNION ALL SELECT hour AS time, 'cancels' AS metric, sum(cancels) AS value FROM demand_hourly WHERE $__timeFilter(hour) GROUP BY hour ORDER BY time",
           "refId": "A"
         }
       ],

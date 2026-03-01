@@ -1,0 +1,18 @@
+# Copy to waf.tfvars (git-ignored) and fill in. One file per region.
+region      = "us-east-1"
+environment = "production"
+alb_arns    = ["arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/app/pricing-prod/0123456789abcdef"]
+
+allow_cidrs       = []          # partner egress IPs, synthetic monitoring
+blocked_countries = []          # from legal, e.g. ["KP", "IR", "SY", "CU"]
+
+ip_rate_limit_per_5min    = 40000
+token_rate_limit_per_5min = 300
+count_only_rules          = ["AWSManagedRulesBotControlRuleSet"]   # flip to [] after a week of clean logs
+
+enable_shield_advanced      = true
+route53_zone_arn            = "arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ"
+health_check_arn            = "arn:aws:route53:::healthcheck/00000000-0000-0000-0000-000000000000"
+shield_auto_response_action = "COUNT"
+
+# pagerduty_cloudwatch_url = "https://events.pagerduty.com/integration/<key>/enqueue"   # pass via TF_VAR_ instead

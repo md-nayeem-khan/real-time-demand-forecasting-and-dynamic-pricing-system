@@ -1,0 +1,25 @@
+# Load-test overlay (issue #23). NEVER use in production: it lifts every rate limit.
+#
+#   docker compose -f deployments/docker/docker-compose.yml \
+#                  -f deployments/docker/docker-compose.loadtest.yml \
+#                  --profile core --profile pricing up -d --build --wait
+#
+# Same effect as `make loadtest-up` (which sets the variables on the command line), but as a
+# file, so CI and anyone reproducing a run use exactly the same settings. See docs/performance.md.
+services:
+  pricing-api:
+    environment:
+      # Locust drives one client id from a handful of IPs: the per-client / per-IP limits would
+      # turn the test into a rate-limiter benchmark (429s). The global limit stays, just higher.
+      API_RATE_LIMIT_USER_PER_MIN: "100000000"
+      API_RATE_LIMIT_IP_PER_MIN: "100000000"
+      API_RATE_LIMIT_GLOBAL_PER_SEC: "1000000"
+      # The audit producer and OTel exporter have no consumer in the core+pricing profiles; with
+      # nothing draining them they only add buffer churn to the measurement.
+      PRICING_AUDIT_ENABLED: "false"
+      OTEL_ENABLED: "false"
+      LOG_LEVEL: WARNING
+    # Kubernetes pods get 1 CPU / 512Mi (helm values); a laptop container gets the same headroom
+    # so the numbers are comparable per replica.
+    mem_limit: 512m
+    cpus: 1.0

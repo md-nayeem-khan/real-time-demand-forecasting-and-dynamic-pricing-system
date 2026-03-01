@@ -42,3 +42,11 @@ app.kubernetes.io/component: {{ .name }}
 {{- define "pricing.image" -}}
 {{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
 {{- end -}}
+
+{{/* cost-allocation labels (issue #25): OpenCost / Kubecost and the cloud bill (via the
+     EKS "split cost allocation" tags) aggregate spend by these. Call with (dict "root" $ "team" $team) */}}
+{{- define "pricing.costLabels" -}}
+pricing-system/cost-center: {{ .root.Values.global.costCenter | quote }}
+pricing-system/team: {{ .team | default "platform" | quote }}
+pricing-system/environment: {{ .root.Values.global.environment | quote }}
+{{- end -}}

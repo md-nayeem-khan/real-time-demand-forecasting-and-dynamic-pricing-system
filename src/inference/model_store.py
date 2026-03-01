@@ -12,7 +12,7 @@ string identifies exact bytes; the manifest's sha256 is checked on load, and a m
 serve rather than serving an artifact nobody validated.
 
 The repository keeps up to ``max_loaded`` versions warm (LRU): champion + canary + one previous
-for instant rollback (docs/architecture/data-flow.md: "LRU cache: 3 recent versions").
+for instant rollback (architecture/data-flow.md: "LRU cache: 3 recent versions").
 """
 
 from __future__ import annotations

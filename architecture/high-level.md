@@ -418,11 +418,13 @@ valid (TTL 180s = 3 missed cycles) before the fallback ladder engages.
 - **Development**: Local (Docker Compose)
 
 ### Namespaces
-- `pricing-api`: API services
-- `ml-inference`: Model serving
-- `streaming`: Flink, Kafka consumers
-- `data`: Redis, PostgreSQL operators
-- `monitoring`: Prometheus, Grafana
+- `pricing`: pricing API + engine, ingestion API, ML inference, forecast refresher, monitors, report CronJobs (one Helm release)
+- `streaming`: Redpanda (Kafka), Flink, Kafka Connect
+- `data`: Redis, Redis Cluster, PostgreSQL (CloudNativePG) + PgBouncer, ClickHouse
+- `observability`: Prometheus, Alertmanager, Grafana, OTel collector
+- `ingress-nginx`: the only namespace allowed to reach the services (NetworkPolicy)
+
+Diagrams at every zoom level, including network topology: [c4-model.md](c4-model.md).
 
 ### Scaling Strategy
 ```yaml
@@ -514,7 +516,10 @@ Notes: PostgreSQL QPS is low because rules are cached in-pod (60s TTL) and decis
 
 ## Related Documentation
 
+- [C4 Model](c4-model.md) - Context, containers, components, deployment and network topology
 - [Sequence Diagrams](sequence-diagrams.md) - Detailed interaction flows
 - [Data Flow](data-flow.md) - Deep dive into data pipelines
+- [Multi-Region Active-Active](multi-region.md) - Proposed evolution of the region-loss story below
+- [Troubleshooting](../docs/troubleshooting.md) - Diagnostic commands by symptom
 - [Trade-offs](../docs/trade-offs.md) - Design decisions
 - [Failure Scenarios](../docs/failure-scenarios.md) - Fault tolerance

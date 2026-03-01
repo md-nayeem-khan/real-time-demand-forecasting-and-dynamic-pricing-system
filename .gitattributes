@@ -1,0 +1,7 @@
+# Scripts that run inside Linux containers must keep LF endings even on Windows checkouts with
+# core.autocrlf=true (a CRLF init.sh fails with "set: -: invalid option", docs/troubleshooting.md).
+*.sh        text eol=lf
+*.conf      text eol=lf
+*.ini       text eol=lf
+Makefile    text eol=lf
+Dockerfile* text eol=lf

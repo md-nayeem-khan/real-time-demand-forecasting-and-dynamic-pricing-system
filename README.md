@@ -129,10 +129,9 @@ Designed with **distributed systems best practices**, **event-driven architectur
 
 ### Prerequisites
 
-- Python 3.9+
-- Docker & Docker Compose
-- Kafka (or use Docker setup)
-- Redis
+- Python 3.11+
+- Docker with Compose v2 (6 GB+ memory for the core profiles)
+- `make` (Git Bash or WSL on Windows; every target is a plain `docker compose` / `python` command)
 
 ### Local Development Setup
 
@@ -142,38 +141,34 @@ git clone https://github.com/md-nayeem-khan/real-time-demand-forecasting-and-dyn
 cd real-time-demand-forecasting-and-dynamic-pricing-system
 
 # Create virtual environment
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
+python -m venv .venv
+source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 
-# Install dependencies
-pip install -r requirements.txt
+# Install dependencies (services + ML + test tooling)
 pip install -r requirements-dev.txt
 
-# Start infrastructure services
-docker-compose up -d
+# Start the core data stores and the pricing API (Compose profiles)
+make up-core up-pricing
 
-# Run database migrations
-python scripts/migrate.py
+# Database migrations + reference data
+make migrate seed
 
-# Start the API server
-uvicorn src.api.main:app --reload --port 8000
-
-# In another terminal, start the stream processor
-python src/streaming/consumer.py
+# Pricing API: http://localhost:8000/docs
+# Add streaming, features, Flink, ML and observability one profile at a time:
+# docs/getting-started.md
 ```
 
 ### Running Tests
 
 ```bash
-# Unit tests
-pytest tests/unit -v
-
-# Integration tests
-pytest tests/integration -v
-
-# Load tests
-locust -f tests/load/pricing_load_test.py
+make test-parallel        # unit tests on every core (~2 min)
+make coverage             # + coverage report, fails under 80 %
+pytest tests/integration/test_containers.py -m integration   # self-provisioned (Docker only)
+make test-integration     # against the Compose stack
+make loadtest-up load-smoke                                  # Locust, 2 minutes
 ```
+
+Strategy and CI layout: [docs/testing.md](docs/testing.md).
 
 ---
 
@@ -260,7 +255,7 @@ Design-phase latency budgets, to be validated with locust load tests (see Testin
 
 ## Testing Strategy
 
-### Unit Tests (85% coverage target)
+### Unit Tests (80% coverage gate in CI; 83% today)
 - Business logic validation
 - Model inference correctness
 - Feature computation accuracy
@@ -272,8 +267,13 @@ Design-phase latency budgets, to be validated with locust load tests (see Testin
 
 ### Load Tests
 - Sustained load: 10K req/s for 1 hour
-- Burst traffic: 25K req/s for 5 minutes
-- Chaos engineering with failure injection
+- Burst traffic: 20K req/s for 5 minutes
+- Baseline, profiling and bottlenecks: [docs/performance.md](docs/performance.md)
+
+### Chaos Engineering
+- Monthly drills: pod kills, network latency, dependency failures, resource exhaustion
+- Hypotheses: <1% errors while degraded, recovery < 10 min, zero acknowledged-event loss
+- [docs/chaos-engineering.md](docs/chaos-engineering.md)
 
 ---
 
@@ -289,12 +289,13 @@ docker-compose -f deployments/docker/docker-compose.yml up -d
 
 ```bash
 # Deploy with Helm
-helm install pricing-system deployments/kubernetes/helm/pricing-system \
-  --namespace production \
-  --values deployments/kubernetes/helm/values-prod.yaml
+helm upgrade --install pricing-system deployments/kubernetes/helm/pricing-system \
+  --namespace pricing --create-namespace \
+  --values deployments/kubernetes/helm/pricing-system/values-prod.yaml \
+  --values deployments/kubernetes/helm/pricing-system/values-us-east-1.yaml
 
 # Check deployment status
-kubectl get pods -n production
+kubectl get pods -n pricing
 ```
 
 ---
@@ -317,8 +318,26 @@ kubectl get pods -n production
 - [Failure Scenarios](docs/failure-scenarios.md) - Fault tolerance strategies
 - [Future Improvements](docs/future-improvements.md) - Enhancement roadmap
 - [Architecture Overview](architecture/high-level.md) - System design
+- [C4 Model](architecture/c4-model.md) - Context, containers, components, deployment, network topology
 - [Sequence Diagrams](architecture/sequence-diagrams.md) - Interaction flows
 - [Data Flow](architecture/data-flow.md) - Data pipeline architecture
+- [Multi-Region Active-Active](architecture/multi-region.md) - Design proposal (issue #31)
+- [Personalized Pricing](architecture/personalized-pricing.md) - Design proposal (issue #32)
+
+**Using and building it**
+- [Getting Started](docs/getting-started.md) / [Developer Onboarding](docs/onboarding.md) / [Contributing](CONTRIBUTING.md)
+- [API Reference](docs/api.md) - Endpoints, examples, auth, errors, rate limits
+- [ML Pipeline](docs/ml-pipeline.md) - Features, training, validation, deployment, monitoring, retraining
+- [Testing](docs/testing.md) / [Performance](docs/performance.md) / [Chaos Engineering](docs/chaos-engineering.md)
+
+**Running it**
+- [Runbooks](docs/runbooks/README.md) / [Troubleshooting](docs/troubleshooting.md)
+- [Observability](docs/observability.md) / [BI & FinOps](docs/finops.md)
+- [Security: API](docs/security/api-security.md) / [WAF & DDoS](docs/security/waf-ddos.md) / [Compliance](docs/compliance.md)
+
+**Research**
+- [Deep Learning for Long-Horizon Forecasting](docs/research/deep-learning-forecasting.md) (issue #29)
+- [Reinforcement Learning Pricing](docs/research/rl-pricing.md) (issue #30)
 
 ---
 
@@ -326,7 +345,7 @@ kubectl get pods -n production
 
 This is a portfolio project. For questions or collaboration:
 - Open an issue for bug reports
-- Submit PRs for enhancements
+- Submit PRs for enhancements: see [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/onboarding.md](docs/onboarding.md)
 - Follow conventional commits
 
 ---

@@ -4,7 +4,8 @@ COMPOSE ?= docker compose
 PY      ?= python
 
 .PHONY: help up-core up-streaming up-features up-apps up-connect up-flink up-ml up-inference up-observability up-logging connectors pitr-drill \
-        up-pricing up-gateway up-security certs \
+        up-pricing up-gateway up-security certs chaos-up chaos-drill loadtest-up load-smoke load-burst \
+        load-sustained profile-pricing test-parallel coverage \
         up-all down clean topics migrate seed test test-unit test-slow test-integration lint fmt helm-lint config
 
 help:            ## list targets
@@ -59,12 +60,39 @@ migrate:         ## postgres (alembic) + clickhouse migrations
 seed:            ## local reference data (regions, products, pricing rules)
 	$(PY) -m scripts.seed_dev_data
 
+# ------------------------------------------------------------------ chaos (issue #21)
+CHAOS_ENV := PRICING_REDIS_URL=redis://toxiproxy:16379/0 \
+             PRICING_DATABASE_URL=postgresql+psycopg://pricing:pricing@toxiproxy:16432/pricing
+chaos-up:        ## core + pricing API wired through Toxiproxy (+ streaming/apps for the broker drill)
+	$(CHAOS_ENV) $(COMPOSE) --profile core --profile pricing --profile chaos up -d --build
+chaos-drill:     ## run every experiment in config/chaos/experiments.yaml (report in reports/chaos)
+	$(PY) -m src.chaos.runner
+
+# ------------------------------------------------------------------ load (issue #23)
+LOAD_ENV := API_RATE_LIMIT_USER_PER_MIN=100000000 API_RATE_LIMIT_IP_PER_MIN=100000000 \
+            API_RATE_LIMIT_GLOBAL_PER_SEC=1000000 PRICING_AUDIT_ENABLED=false PRICING_OTEL_ENABLED=false
+LOCUST := $(PY) -m locust -f tests/load/locustfile.py --headless --host http://127.0.0.1:8000 --only-summary
+loadtest-up:     ## pricing API with rate limits lifted (never in production)
+	$(LOAD_ENV) $(COMPOSE) --profile core --profile pricing up -d --build
+load-smoke:      ## 2 min, laptop scale
+	LOAD_PROFILE=smoke LOAD_SCALE=2.5 LOAD_DURATION=120 LOAD_SEED=1 $(LOCUST)
+load-burst:      ## burst profile at LOAD_SCALE (default 0.005 = 100 req/s burst)
+	LOAD_PROFILE=burst LOAD_SCALE=$${LOAD_SCALE:-0.005} LOAD_SEED=1 $(LOCUST) --processes 2
+load-sustained:  ## sustained profile; full size needs a distributed run (docs/performance.md)
+	LOAD_PROFILE=sustained LOAD_SCALE=$${LOAD_SCALE:-0.005} LOAD_DURATION=$${LOAD_DURATION:-600} LOAD_SEED=1 $(LOCUST) --processes 2
+profile-pricing: ## cProfile of the request path, in-process (reports/profile/pricing.prof)
+	$(PY) -m tests.load.profile_pricing --mode miss --out reports/profile/pricing.prof
+
 test: test-unit  ## alias
 test-unit:
 	$(PY) -m pytest tests/unit -q
+test-parallel:   ## unit tests on every core
+	$(PY) -m pytest tests/unit -q -n auto --dist loadfile
+coverage:        ## unit tests + coverage report, fails under 80 % (the CI gate)
+	$(PY) -m pytest tests/unit -q -n auto --dist loadfile --cov=src --cov-report=term --cov-report=html --cov-fail-under=80
 test-slow:       ## trains real models (minutes)
 	$(PY) -m pytest tests/unit -q -m slow
-test-integration: ## needs `make up-core up-streaming up-features`
+test-integration: ## Compose-stack tests need `make up-core up-streaming up-features`; testcontainers tests start their own
 	$(PY) -m pytest tests/integration -q -m integration
 lint:
 	$(PY) -m ruff check src scripts tests && $(PY) -m black --check src scripts tests
